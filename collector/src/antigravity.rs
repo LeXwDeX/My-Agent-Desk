@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rusqlite::types::Value as Sql;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::scan::FileCache;
 
@@ -83,7 +83,7 @@ pub fn parse_ts(s: &str) -> Option<i64> {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
-    if !(1..=12).contains(&mo) || !(1..=mdays).contains(&d) || h > 23 || mi > 59 || sec > 59 {
+    if y < 1 || !(1..=12).contains(&mo) || !(1..=mdays).contains(&d) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
     let mut i = 19;
@@ -109,6 +109,10 @@ pub fn parse_ts(s: &str) -> Option<i64> {
         Some(b'Z') if i + 1 == b.len() => {}
         Some(&c @ (b'+' | b'-')) if b.len() == i + 6 && sep(i + 3, b':') => {
             let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            // 同 Python：时区偏移的小时 0..23、分钟 0..59
+            if oh > 23 || om > 59 {
+                return None;
+            }
             off = (oh * 3600 + om * 60) * if c == b'-' { -1 } else { 1 };
         }
         _ => return None,
@@ -139,8 +143,11 @@ fn pct_decode(s: &str) -> String {
 pub fn project_of(workspace_uris: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(workspace_uris).unwrap_or(serde_json::Value::Null);
     for u in v.as_array().into_iter().flatten().filter_map(|u| u.as_str()) {
-        let rest = u.split_once("://").map_or(u, |(_, r)| r);
-        let path = rest.find('/').map_or("", |i| &rest[i..]);
+        // 同 Python urlparse：带 :// 的取主机之后的路径；不带的（裸目录名 / 相对路径）整串当路径
+        let path = match u.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+            None => u,
+        };
         let path = path.split(['?', '#']).next().unwrap_or("");
         if let Some(name) = pct_decode(path).rsplit('/').find(|s| !s.is_empty()) {
             return name.to_owned();
@@ -312,9 +319,16 @@ fn detail_inner(p: &Path) -> rusqlite::Result<Detail> {
     Ok(out)
 }
 
-/// 读不了返回 Err：FileCache 不缓存失败结果（可能只是暂时被锁或正在 checkpoint），下一轮再读；调用方退回空细节
+/// 暂时被锁 / 打不开（可能正在 checkpoint）返回 Err：FileCache 不缓存失败结果，下一轮再读；调用方退回空细节。
+/// 其它错误（表或列不存在、不是 SQLite、列类型不对）在库没变之前每轮都一样：返回空细节让 FileCache 按当前签名缓存，免得每轮重开
 pub fn detail(p: &Path, _size: u64, _prev: Option<(u64, &Detail)>) -> io::Result<Detail> {
-    detail_inner(p).map_err(io::Error::other)
+    match detail_inner(p) {
+        Ok(d) => Ok(d),
+        Err(e @ rusqlite::Error::SqliteFailure(rusqlite::ffi::Error { code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::CannotOpen, .. }, _)) => {
+            Err(io::Error::other(e))
+        }
+        Err(_) => Ok(Detail::default()),
+    }
 }
 
 /// 会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None。
@@ -458,7 +472,8 @@ pub fn collect(root: &Path, horizon: f64, now: f64, cache: &mut FileCache<Detail
         };
         items.push(Conv {
             id: cid,
-            title: text(title).trim().to_owned(),
+            // 同 Python str.strip()：\x1c-\x1f 也算空白
+            title: text(title).trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)).to_owned(),
             start: created_ms(&raw).unwrap_or(last).min(last),
             last,
             project: project_of(&text(ws)),
@@ -609,6 +624,9 @@ mod tests {
         assert_eq!(parse_ts("2026-02-31 03:03:05Z"), None);
         assert_eq!(parse_ts("2028-02-29 00:00:00Z"), Some(1835395200000));
         assert_eq!(parse_ts("2026-12-09 03:03:05 junk"), None);
+        assert_eq!(parse_ts("2026-12-09 03:03:05+24:00"), None); // 同 Python：偏移小时须 0..23
+        assert_eq!(parse_ts("2026-12-09 03:03:05+05:60"), None);
+        assert_eq!(parse_ts("0000-01-01 00:00:00Z"), None); // 同 Python：年份 1..9999
     }
 
     #[test]
@@ -620,6 +638,7 @@ mod tests {
         assert_eq!(project_of(r#"["file:///%E4%B8%AD"]"#), "中");
         assert_eq!(project_of(r#"["file:///a/%zz%"]"#), "%zz%");
         assert_eq!(project_of(r#""file:///a/b""#), "antigravity");
+        assert_eq!(project_of(r#"["proj"]"#), "proj"); // 同 Python urlparse：不带 :// 的整串当路径
         assert_eq!(project_of(r#"["vscode-remote://ssh-remote+[fe80::1]/home/p?x#y"]"#), "p");
     }
 
