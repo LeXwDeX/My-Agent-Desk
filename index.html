@@ -20,7 +20,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#0c0d10; --panel:#131418; --panel2:#17181d; --line:#22242b; --line2:#2c2f37;
   --text:#ebe7df; --dim:#8b877f; --faint:#5b5852;
   --work:#ff9a3c; --idle:#e8c46a; --done:#6fcf8a; --stop:#8c93a3; --fail:#ff6b6b;
-  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8;
+  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8; --codex:#ff7aa8;
   --accent:#ffd166; --av:#1d1f25;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
@@ -29,7 +29,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#f2efe8; --panel:#ffffff; --panel2:#faf8f3; --line:#e6e1d6; --line2:#d5cfc2;
   --text:#24221e; --dim:#6b665d; --faint:#9d978b;
   --work:#dd6c0b; --idle:#a47d06; --done:#23935a; --stop:#6c7484; --fail:#d63c3c;
-  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc; --agy:#12887e;
+  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc; --agy:#12887e; --codex:#d0306f;
   --accent:#f0a800; --av:#efece6;
 }
 /* ============ 原泳道看板样式（颜色全部走主题变量） ============ */
@@ -69,6 +69,26 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .stat .col{display:flex;flex-direction:column;gap:5px;flex:1;min-width:0}
 .bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;width:100%}
 .bar i{display:block;height:100%;background:var(--work);transition:width .8s ease}
+
+/* quota 订阅用量 */
+.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:8px 10px;margin:0 0 12px}
+.quota[hidden]{display:none}
+.qd{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
+.qh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:5px;white-space:nowrap}
+.qh i{width:8px;height:8px;border-radius:2px;background:var(--qc);flex:none;align-self:center}
+.qh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.qh small{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.qh em{margin-left:auto;font-style:normal;font-size:10.5px;color:var(--idle);flex:none}
+.qw{display:grid;grid-template-columns:5.2em minmax(40px,1fr) auto;align-items:center;gap:0 10px;padding:2px 0;font-size:11px}
+.qn{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qbar{height:5px;background:var(--line);border-radius:3px;overflow:hidden}
+.qbar i{display:block;height:100%;background:var(--done);border-radius:3px;transition:width .8s ease}
+.qw.warn .qbar i{background:var(--work)} .qw.crit .qbar i{background:var(--fail)}
+.qt{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+.qt b{font-weight:700;color:var(--text)}
+.qw.warn .qt b{color:var(--work)} .qw.crit .qt b{color:var(--fail)} .qw.na .qt b{color:var(--faint)}
+.qw.exp .qt{color:var(--faint)}
+.qd.stale .qbar{opacity:.35} .qd.stale .qt b{opacity:.6}
 
 /* sources */
 .sources{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
@@ -202,6 +222,7 @@ body{height:100vh;height:100dvh;display:grid;grid-template-columns:minmax(0,1fr)
 #top h1{font-size:24px;margin-top:4px}
 #top .clock{font-size:32px}
 #top .stats{margin:0}
+#top .quota{grid-column:1/-1;margin:2px 0 0}
 
 /* 任务栏：一台设备一行，左边机器名，右边是这台机器上的任务标签（多了横向滚动） */
 .map{padding:2px 0;min-width:0}
@@ -365,6 +386,7 @@ body.full .office{position:fixed;inset:0;z-index:50;border-radius:0;border:0}
     </div>
     <div class="clock" id="clock"></div>
   </div>
+  <section class="quota" id="quota" hidden aria-label="订阅用量"></section>
 </header>
 
 <div class="ticker"><div class="lab"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M10.25 3.5L5 8l5.25 4.5z"/></svg> FEED</div><div class="track"><div class="run" id="ticker"></div></div></div>
@@ -454,7 +476,7 @@ const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
+const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8", codex:"#ff7aa8"};
 const srcHex = id => SRC_HEX[String(id || "").split("@")[0]] || "#5b9dff";
 const DEV_HEX = ["#5b9dff", "#e08a5f", "#4fbf7a", "#a884ff", "#ff7aa8", "#3cc3b8", "#f0a35e", "#7aa2ff"];
 const JOB_HEX = ["#ff9a3c", "#5b9dff", "#4fbf7a", "#a884ff", "#e8b84a", "#3cc3b8", "#ff7aa8", "#8cc152", "#f08a4b", "#7aa2ff"];
@@ -2791,8 +2813,8 @@ function projLabel(n){ return String(n).replace(/_+/g, " ").trim().toUpperCase()
 /* 原泳道看板（顶部统计 / 档位 / 排班泳道 / 日志 / 跑马灯），包成模块以免与体素场景的全局名冲突 */
 const Deck = (() => {
 const $ = id => document.getElementById(id);
-const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)"};
-const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
+const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)", codex:"var(--codex)"};
+const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8", codex:"#ff7aa8"};
 const JOB_PALETTE = ["#ff9a3c","#5b9dff","#6fcf8a","#a884ff","#e8c46a","#4fd1c5","#ff7aa8","#9ccc65","#f0a35e","#7aa2ff"];
 const KIND_LABEL = {on:"ON DUTY", finished:"FINISHED", done:"DONE", stopped:"STOPPED", failed:"FAILED"};
 const ST_LABEL = {working:"WORKING", idle:"IDLE", finished:IC.check+" FINISHED", done:IC.check+" DONE", stopped:IC.stop+" STOPPED", failed:IC.close+" FAILED"};
@@ -2846,6 +2868,47 @@ function now(){return Date.now()+S.skew}
 function dur(ms){ms=Math.max(0,ms);const s=Math.round(ms/1000);if(s<60)return s+"s";const m=Math.floor(s/60);if(m<60)return m+"m "+String(s%60).padStart(2,"0")+"s";return Math.floor(m/60)+"h "+String(m%60).padStart(2,"0")+"m"}
 function ago(t){const s=Math.round((now()-t)/1000);if(s<60)return s+"s 前";const m=Math.round(s/60);if(m<120)return m+"m 前";return Math.round(m/60)+"h 前"}
 function hm(t,sec){const d=new Date(t);const p=n=>String(n).padStart(2,"0");return p(d.getHours())+":"+p(d.getMinutes())+(sec?":"+p(d.getSeconds()):"")}
+
+// <quota> 订阅用量（纯函数，不碰 DOM）：重置时间一律用后端给的 resets_at（毫秒），页面不写死任何重置点
+const QUOTA_STALE_MS=15*60e3, QUOTA_FAR_MS=48*3600e3, QUOTA_DAYS=["周日","周一","周二","周三","周四","周五","周六"];
+const quotaNum=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
+function quotaPct(used){ const n=quotaNum(used); return n==null?null:Math.max(0,Math.min(100,Math.round(n))) }   // 已用 %，取整到 0~100；未知 → null
+function quotaLevel(pct){ return pct==null?"na":pct>=95?"crit":pct>=80?"warn":"ok" }                          // ≥95 危险，≥80 警示
+function quotaReset(at, now, est){                                      // 重置倒计时文案；est = 按窗口长度顺延推算的重置点，前面标“约”
+  const t=quotaNum(at); if(t==null) return est?"窗口未开始":"";   // est 且无重置点 = 当前没有进行中的窗口（短窗口从首次使用起算）
+  const d=t-now, pre=est?"约 ":"";
+  if(d<=0) return "已过重置时间";
+  if(d>QUOTA_FAR_MS){ const x=new Date(t), p=n=>String(n).padStart(2,"0"); return pre+(d>6*864e5?(x.getMonth()+1)+"/"+x.getDate()+" ":"")+QUOTA_DAYS[x.getDay()]+" "+p(x.getHours())+":"+p(x.getMinutes())+" 重置" }   // 6 天以上带上日期，免得看成本周
+  const m=Math.floor(d/60e3);
+  if(m<1) return pre+"不到 1 分钟后重置";
+  if(m<60) return pre+m+" 分后重置";
+  return pre+Math.floor(m/60)+" 小时"+(m%60?" "+m%60+" 分":"")+"后重置";
+}
+function quotaAge(at, now){                                             // 快照超过 15 分钟算陈旧，返回“x 小时前的数据”；新鲜或未知返回 ""
+  const t=quotaNum(at); if(t==null||now-t<=QUOTA_STALE_MS) return "";
+  const m=Math.floor((now-t)/60e3);
+  if(m<60) return m+" 分钟前的数据";
+  const hh=Math.floor(m/60);
+  return hh<48 ? hh+" 小时前的数据" : Math.floor(hh/24)+" 天前的数据";
+}
+function quotaWin(w, now){
+  w=w&&typeof w==="object"?w:{};
+  const pct=quotaPct(w.used), t=quotaNum(w.resets_at);
+  return {label:String(w.label??w.key??""), pct, left:pct==null?null:100-pct, level:quotaLevel(pct), used:quotaNum(w.used),
+    expired:t!=null&&t<=now, reset:quotaReset(w.resets_at, now, !!w.est)};
+}
+function quotaHtml(list, now){                                          // 外来文本一律过 h()；无数据返回 ""
+  if(!Array.isArray(list)) return "";
+  return list.map((q,i)=>{
+    if(!q||typeof q!=="object") return "";
+    const age=quotaAge(q.at, now), wins=(Array.isArray(q.windows)?q.windows:[]).map(w=>quotaWin(w, now));
+    return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
+      <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>
+      ${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}
+    </div>`;
+  }).join("");
+}
+// </quota>
 
 /* 像素头像：按 id 生成 8x8 左右对称小人，颜色由哈希决定 */
 const AV_CACHE = new Map();
@@ -2921,6 +2984,12 @@ function renderSources(){
       <span class="nm">${h(s.label)}</span>
       <span class="meta">${s.working?`<em>${s.working} 工作</em> · `:""}${s.online}/${s.sessions} 在线${s.agents?` · ${s.agents} 子`:""}</span>
     </button>`).join(""));
+}
+
+function renderQuota(){
+  const el=$("quota"); if(!el) return;
+  const html=quotaHtml(S.data.quotas, now());
+  el.hidden=!html; patch(el,html);
 }
 
 function renderJobs(){
@@ -3107,7 +3176,7 @@ addEventListener("keydown", e => { if(e.key==="Escape" && S.pinReply!=null){ S.p
 function render(){
   if(!S.data) return;
   patch($("eyebrow"),`AGENT DECK · <span style="text-transform:none;color:var(--text)">${h(S.data.host)}</span> · 值班台`);
-  renderStats(); renderSources(); renderJobs(); renderAxis(); renderLanes(); renderLog();
+  renderStats(); renderQuota(); renderSources(); renderJobs(); renderAxis(); renderLanes(); renderLog();
   if(API.onRender) API.onRender();
   rtShow();
 }

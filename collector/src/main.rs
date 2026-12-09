@@ -6,6 +6,7 @@
 mod antigravity;
 #[macro_use]
 mod logging;
+mod quota;
 mod scan;
 mod text;
 mod timefmt;

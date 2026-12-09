@@ -607,6 +607,8 @@ pub fn default_sources() -> Vec<Source> {
         mk("ds", "claude-ds", "~/.claude-deepseek", None, None),
         mk("qwen", "claude-qwen", "~/.claude-qwen", None, None),
         Source { kind: Some("antigravity".into()), ..mk("agy", "Antigravity", "~/.gemini/antigravity", None, None) },
+        // 只采订阅用量，不采会话
+        Source { kind: Some("codex".into()), ..mk("codex", "Codex", "~/.codex", None, None) },
     ]
 }
 
@@ -642,7 +644,7 @@ fn entry_match(rule: &Value, entry: &Value) -> bool {
     }
 }
 
-fn pid_alive(pid: i64) -> bool {
+pub(crate) fn pid_alive(pid: i64) -> bool {
     let Ok(p) = libc::pid_t::try_from(pid) else { return false };
     // SAFETY: kill(pid, 0) 只做存在性/权限检查，不发送信号
     if unsafe { libc::kill(p, 0) } == 0 {
@@ -818,6 +820,7 @@ pub struct State {
     pub sources: Vec<SrcStat>,
     pub leads: Vec<Lead>,
     pub events: Vec<Event>,
+    pub quotas: Vec<crate::quota::Quota>,
 }
 
 pub fn status_order(s: &str) -> u8 {
@@ -840,12 +843,13 @@ pub struct Scanner {
     sub_cache: FileCache<SubInfo>,
     app_cache: FileCache<AppMeta>,
     agy_cache: FileCache<Detail>,
+    quota_state: crate::quota::QuotaState,
 }
 
 impl Scanner {
     pub fn new(conf: Config) -> Self {
         let (names, lead_names) = name_pools();
-        Scanner { conf, names, lead_names, sess_cache: FileCache::new(), sub_cache: FileCache::new(), app_cache: FileCache::new(), agy_cache: FileCache::new() }
+        Scanner { conf, names, lead_names, sess_cache: FileCache::new(), sub_cache: FileCache::new(), app_cache: FileCache::new(), agy_cache: FileCache::new(), quota_state: crate::quota::QuotaState::new() }
     }
 
     /// 在 Claude App 里已归档的 CLI 会话 id。同一 id 也出现在未归档的 App 会话里时不算归档。
@@ -983,7 +987,7 @@ impl Scanner {
 
         // 按 dir 原样分组，保持首次出现顺序
         let mut by_dir: Vec<(String, Vec<&Source>)> = Vec::new();
-        for s in sources.iter().filter(|s| s.kind.as_deref() != Some("antigravity")) {
+        for s in sources.iter().filter(|s| !matches!(s.kind.as_deref(), Some("antigravity" | "codex"))) {
             match by_dir.iter_mut().find(|(d, _)| *d == s.dir) {
                 Some((_, v)) => v.push(s),
                 None => by_dir.push((s.dir.clone(), vec![s])),
@@ -1245,7 +1249,8 @@ impl Scanner {
         });
         events.sort_by(|a, b| b.at.f().total_cmp(&a.at.f()));
         events.truncate(400);
-        State { now, hours, host: self.conf.host.clone(), sources: src_stats, leads, events }
+        let quotas = crate::quota::collect(sources, now, &mut self.quota_state);
+        State { now, hours, host: self.conf.host.clone(), sources: src_stats, leads, events, quotas }
     }
 }
 
