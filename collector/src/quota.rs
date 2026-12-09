@@ -1062,7 +1062,8 @@ done
 
     fn age(e: &Arc<Mutex<Live>>, secs: u64) {
         let mut g = lock(e);
-        g.ok_at = g.ok_at.map(|t| t.checked_sub(Duration::from_secs(secs)).unwrap());
+        // 开机不久的主机上单调时钟可能不够往回减：减不动就记为“从没成功过”，对 TTL / 过期判断等价于足够旧
+        g.ok_at = g.ok_at.and_then(|t| t.checked_sub(Duration::from_secs(secs)));
     }
 
     #[test]
