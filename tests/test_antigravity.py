@@ -95,6 +95,8 @@ class Pure(unittest.TestCase):
         self.assertEqual(antigravity.project_of('["file:///a/b/my%20proj"]'), "my proj")
         self.assertEqual(antigravity.project_of("[]"), "antigravity")
         self.assertEqual(antigravity.project_of("坏的"), "antigravity")
+        self.assertEqual(antigravity.project_of('"file:///a/b"'), "antigravity")  # 不是数组：同 Rust，不逐字符当 URI
+        self.assertEqual(antigravity.project_of('["vscode-remote://ssh-remote+[fe80::1]/home/p?x#y"]'), "p")  # urlparse 抛错也不炸
 
     def test_created_ms(self):
         self.assertEqual(antigravity.created_ms(raw_summary(1_796_000_000)), 1_796_000_000_000)
@@ -226,6 +228,22 @@ class ScanIntegration(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "on" and e["aid"] for e in st["events"]))
         clean = server.sanitize(st)  # 能通过 hub 的入参校验
         self.assertEqual(len(clean["leads"]), 1)
+
+    def test_working_subagent_promotes_stopped_lead_and_sorts_first(self):
+        fx = Fixture()
+        antigravity._CACHE.clear()
+        try:
+            fx.add("p", "被停的主会话", ago=60, killed=1)
+            fx.add("done", "早完成的子任务", ago=20, parent="p", agent="coder")
+            fx.add("run", "还在跑的子任务", ago=50, parent="p", agent="tester", busy=1)
+            src = {"id": "agy", "label": "Antigravity", "dir": str(fx.root), "kind": "antigravity"}
+            st = server.scan([src], 12)
+        finally:
+            fx.close()
+        (lead,) = st["leads"]
+        self.assertEqual(lead["status"], "working")  # 同 Claude 档位：任一子 agent 在工作，stopped 主会话也提升
+        self.assertEqual([a["id"] for a in lead["agents"]], ["run", "done"])  # 在工作的排前面
+        self.assertFalse(any(e["kind"] == "stopped" and e["aid"] is None for e in st["events"]))
 
     def test_default_sources_include_antigravity(self):
         self.assertIn("agy", [s["id"] for s in server.DEFAULT_SOURCES])

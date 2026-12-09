@@ -619,6 +619,8 @@ mod tests {
         assert_eq!(project_of("坏的"), "antigravity");
         assert_eq!(project_of(r#"["file:///%E4%B8%AD"]"#), "中");
         assert_eq!(project_of(r#"["file:///a/%zz%"]"#), "%zz%");
+        assert_eq!(project_of(r#""file:///a/b""#), "antigravity");
+        assert_eq!(project_of(r#"["vscode-remote://ssh-remote+[fe80::1]/home/p?x#y"]"#), "p");
     }
 
     #[test]

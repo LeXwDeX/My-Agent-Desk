@@ -107,7 +107,12 @@ def project_of(workspace_uris, fallback: str = "antigravity") -> str:
         uris = []
     for u in uris:
         if isinstance(u, str):
-            name = Path(unquote(urlparse(u).path)).name
+            try:
+                path = urlparse(u).path
+            except ValueError:  # 方括号主机（IPv6 等）urlparse 会抛错：同 Rust 端，取 :// 之后第一个 / 起、? # 之前的路径
+                rest = u.split("://", 1)[-1]
+                path = re.split(r"[?#]", rest[rest.find("/"):], maxsplit=1)[0] if "/" in rest else ""
+            name = Path(unquote(path)).name
             if name:
                 return name
     return fallback
@@ -170,7 +175,9 @@ def archived_ids(root: Path) -> set[str]:
         return out
     for f in files:
         try:
-            if re.search(r"\barchived:\s*true\b", _outside_quotes(f.read_text(errors="replace")[:4096])):
+            # 按 UTF-8 解码、不做换行转换：同 Rust 端 from_utf8_lossy 后取前 4096 个字符，不随系统 locale 变
+            head = f.read_bytes().decode("utf-8", "replace")[:4096]
+            if re.search(r"\barchived:\s*true\b", _outside_quotes(head)):
                 out.add(f.stem)
         except OSError:
             continue
