@@ -350,14 +350,12 @@ def collect(sources: list[dict], now_ms: int | None = None) -> list[dict]:
                 q, label = agy_quota(root, now_ms), s.get("label") or "Antigravity"
             elif kind == "codex":
                 q, label = codex_quota(root, now_ms), s.get("label") or "Codex"
-            elif not kind:  # 缺省或空字符串都按 Claude 目录处理（与 scan() 和 deck-push 一致）
+            else:  # 其余（缺省、空字符串、未知 kind）都按 Claude 目录处理（与 scan() 和 deck-push 一致）
                 if s["dir"] in seen_dirs:
                     continue
                 seen_dirs.add(s["dir"])
                 q = claude_quota(root, now_ms)
                 label = "Claude" if s["dir"].rstrip("/") == "~/.claude" else (s.get("label") or "Claude")
-            else:
-                continue
         except Exception:  # noqa: BLE001
             continue
         if q:

@@ -987,7 +987,7 @@ impl Scanner {
 
         // 按 dir 原样分组，保持首次出现顺序
         let mut by_dir: Vec<(String, Vec<&Source>)> = Vec::new();
-        for s in sources.iter().filter(|s| s.kind.is_none()) {
+        for s in sources.iter().filter(|s| !matches!(s.kind.as_deref(), Some("antigravity" | "codex"))) {
             match by_dir.iter_mut().find(|(d, _)| *d == s.dir) {
                 Some((_, v)) => v.push(s),
                 None => by_dir.push((s.dir.clone(), vec![s])),

@@ -442,7 +442,7 @@ def scan(sources: list[dict], hours: float) -> dict:
 
     by_dir: dict[str, list[dict]] = {}
     for s in sources:
-        if s.get("kind"):
+        if s.get("kind") in ("antigravity", "codex"):
             continue  # antigravity 数据格式不同，下面单独处理；codex 只采订阅用量
         by_dir.setdefault(s["dir"], []).append(s)
 

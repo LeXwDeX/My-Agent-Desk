@@ -443,7 +443,8 @@ pub fn collect(sources: &[Source], now_ms: i64, st: &mut QuotaState) -> Vec<Quot
         let (body, label) = match s.kind.as_deref() {
             Some("antigravity") => (agy_quota(&root, now_ms, &mut st.agy), label_of("Antigravity")),
             Some("codex") => (codex_quota(&root, now_ms, &mut st.codex), label_of("Codex")),
-            None => {
+            _ => {
+                // 缺省或未知 kind 都按 Claude 目录处理（与 scan 一致）
                 if seen_dirs.contains(&s.dir.as_str()) {
                     continue;
                 }
@@ -451,7 +452,6 @@ pub fn collect(sources: &[Source], now_ms: i64, st: &mut QuotaState) -> Vec<Quot
                 let label = if s.dir.trim_end_matches('/') == "~/.claude" { "Claude".to_owned() } else { label_of("Claude") };
                 (claude_quota(&root, now_ms), label)
             }
-            Some(_) => continue,
         };
         if let Some(b) = body {
             out.push(Quota { id: s.id.clone(), label, plan: b.plan, at: b.at, windows: b.windows });
@@ -704,7 +704,7 @@ mod tests {
         let sources = vec![src("app", &dir, None), src("cli", &dir, None), src("x", "/nonexistent/dir", Some("other"))];
         let mut st = QuotaState::new();
         let q = collect(&sources, NOW, &mut st);
-        assert_eq!(q.len(), 1); // 同目录只出一份，用第一个档位的 id；未知 kind 跳过
+        assert_eq!(q.len(), 1); // 同目录只出一份，用第一个档位的 id；未知 kind 按 Claude 目录处理，同目录并入第一个
         assert_eq!((q[0].id.as_str(), q[0].label.as_str()), ("app", "app"));
         let _ = fs::remove_dir_all(&d);
     }
