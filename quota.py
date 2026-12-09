@@ -377,12 +377,13 @@ def _live_refresh(key: str, bin_path: str, home: Path | None) -> None:
         err = type(e).__name__
     finally:
         with _LIVE_LOCK:
-            st = _LIVE[key]
-            st["running"] = False
-            if rl is not None:
-                st.update(best={"at": int(time.time() * 1000), "rl": rl}, ok_at=time.monotonic(), fail_until=0.0, err=None)
+            st = _LIVE.get(key)  # 缓存在刷新期间被清掉（如测试 setUp）时不重建条目，也不在后台线程里抛 KeyError
+            if st is None:
+                pass
+            elif rl is not None:
+                st.update(running=False, best={"at": int(time.time() * 1000), "rl": rl}, ok_at=time.monotonic(), fail_until=0.0, err=None)
             else:
-                st.update(fail_until=time.monotonic() + CODEX_LIVE_FAIL_TTL, err=err)
+                st.update(running=False, fail_until=time.monotonic() + CODEX_LIVE_FAIL_TTL, err=err)
 
 
 def codex_live(root: Path) -> dict | None:
@@ -402,6 +403,8 @@ def codex_live(root: Path) -> dict | None:
                     threading.Thread(target=_live_refresh, args=(key, b, home), daemon=True, name="codex-live").start()
                 except RuntimeError:
                     st["running"] = False
+            else:  # 找不到 codex：同样进入冷却，免得每次采集都在锁里重新扫一遍 PATH
+                st.update(fail_until=now + CODEX_LIVE_FAIL_TTL, err="NotFound")
         return best
 
 

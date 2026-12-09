@@ -129,6 +129,12 @@ class LiveTest(unittest.TestCase):
             self.assertEqual(quota.codex_bin(), b)
         with mock.patch.dict(os.environ, {"DECK_CODEX_BIN": str(self.d / "nope")}):
             self.assertIsNone(quota.codex_bin())  # 设置了就只认它
+            # 找不到 codex：进入冷却，冷却期内不再查找
+            root = self.d / "nocodex"
+            self.assertIsNone(quota.codex_live(root))
+            self.assertEqual(quota._LIVE[str(root)]["err"], "NotFound")
+            with mock.patch.object(quota, "codex_bin", side_effect=AssertionError("冷却期内不该再找 codex")):
+                self.assertIsNone(quota.codex_live(root))
 
     def test_cache_ttl_and_fallback(self):
         b = self.fake()

@@ -534,6 +534,11 @@ fn codex_live(entry: &Arc<Mutex<Live>>, home: Option<PathBuf>, wait: bool, find:
         } else {
             let bin = find();
             g.running = bin.is_some();
+            if bin.is_none() {
+                // 找不到 codex：同样进入冷却，免得每次采集都重新扫一遍 PATH
+                g.fail_until = Some(now + CODEX_LIVE_FAIL_TTL);
+                g.err = Some("NotFound");
+            }
             bin
         }
     };
@@ -1168,6 +1173,9 @@ done
         let e3: Arc<Mutex<Live>> = Arc::default();
         assert!(codex_live(&e3, None, true, || None).is_none());
         assert!(!lock(&e3).running);
+        assert_eq!(lock(&e3).err, Some("NotFound"));
+        // 冷却期内不再查找
+        assert!(codex_live(&e3, None, true, || panic!("冷却期内不该再找 codex")).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 }
