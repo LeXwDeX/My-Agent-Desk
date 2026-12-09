@@ -3,6 +3,7 @@
 //! 只读扫描本机 Claude Code 各档位目录，每 N 秒把 `{"device": 名字, "state": 扫描结果}`
 //! POST 到 `<hub>/api/ingest`。`--once` 只扫描一次并把 state 打印到 stdout。
 
+mod antigravity;
 #[macro_use]
 mod logging;
 mod scan;

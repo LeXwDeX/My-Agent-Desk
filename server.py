@@ -21,6 +21,11 @@ from pathlib import Path
 
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
+# 标准库也有一个 antigravity 模块（导入即打开浏览器）；把本目录放到最前，确保 -P / PYTHONSAFEPATH 下也导入本仓库的文件
+import sys  # noqa: E402
+if not sys.path or sys.path[0] != str(HERE):
+    sys.path.insert(0, str(HERE))
+import antigravity  # noqa: E402  Antigravity 会话采集（只读 ~/.gemini/antigravity）
 
 # 档位定义：id、显示名、配置目录、入口过滤（None = 不过滤）、model_label（可选：强制该档位统一显示的模型名；
 # 默认不设，显示调用时用的模型名（transcript 的 requestedModel），原样显示）
@@ -29,7 +34,9 @@ DEFAULT_SOURCES = [
     {"id": "cli", "label": "claude", "dir": "~/.claude", "entry": "!claude-desktop"},
     {"id": "ds", "label": "claude-ds", "dir": "~/.claude-deepseek", "entry": None},
     {"id": "qwen", "label": "claude-qwen", "dir": "~/.claude-qwen", "entry": None},
+    {"id": "agy", "label": "Antigravity", "dir": "~/.gemini/antigravity", "kind": "antigravity"},
 ]
+_AGY_ERR: dict[str, str] = {}  # Antigravity 档位上一次的读取错误（按档位 id），只用于去重日志
 
 LIVE_SECS = 90  # 记录文件在这段时间内有写入，视为仍在工作
 HEAD_BYTES = 96 * 1024
@@ -416,6 +423,8 @@ def scan(sources: list[dict], hours: float) -> dict:
 
     by_dir: dict[str, list[dict]] = {}
     for s in sources:
+        if s.get("kind") == "antigravity":
+            continue  # 数据格式不同，下面单独处理
         by_dir.setdefault(s["dir"], []).append(s)
 
     for dir_, srcs in by_dir.items():
@@ -545,6 +554,54 @@ def scan(sources: list[dict], hours: float) -> dict:
                     ss["online"] += 1
                 if lead["status"] == "working" or any(x["status"] == "working" for x in lead["agents"]):
                     ss["working"] += 1
+
+    for s in sources:
+        if s.get("kind") != "antigravity":
+            continue
+        ss = src_stats[s["id"]] = {"id": s["id"], "label": s["label"], "dir": s["dir"], "online": 0, "working": 0, "sessions": 0, "agents": 0}
+        try:  # 私有格式，解析出意外只让本档位为空，不拖垮整个 scan
+            convs = antigravity.collect(Path(os.path.expanduser(s["dir"])), horizon)
+            _AGY_ERR.pop(s["id"], None)
+        except Exception as e:  # noqa: BLE001
+            if _AGY_ERR.get(s["id"]) != repr(e):  # 同一错误只打印一次，免得每 2 秒刷屏
+                _AGY_ERR[s["id"]] = repr(e)
+                print(f"Antigravity 档位 {s['id']} 读取失败：{e!r}", flush=True)
+            convs = []
+        for c in convs:
+            lead = {
+                "id": c["id"], "src": s["id"], "name": pick(LEAD_NAMES, s["id"] + c["id"]),
+                "title": c["title"] or c["project"], "project": c["project"], "branch": None,
+                "model": s.get("model_label") or c["model"], "pid": None, "status": c["status"],
+                "start": c["start"], "last": c["last"], "reply": c["reply"], "tool": c["tool"], "agents": [],
+            }
+            for x in c["agents"]:
+                st = "working" if x["status"] == "working" else ("stopped" if x["status"] == "stopped" else "finished")
+                a = {
+                    "id": x["id"], "name": pick(NAMES, x["id"]), "type": x["agent_name"] or "agent",
+                    "task": x["title"], "model": s.get("model_label") or x["model"], "bg": True, "status": st,
+                    "start": x["start"], "last": x["last"], "reply": x["reply"], "tool": x["tool"],
+                }
+                lead["agents"].append(a)
+                base = {"src": s["id"], "lid": c["id"], "aid": a["id"], "who": a["name"], "job": a["type"], "task": a["task"]}
+                events.append({**base, "at": a["start"], "kind": "on"})
+                if st != "working":
+                    events.append({**base, "at": a["last"], "kind": st})
+                if st == "working" and lead["status"] in ("idle", "stopped"):  # 同 Claude 档位：任一子 agent 在工作，主会话提升为 working
+                    lead["status"] = "working"
+            lead["agents"].sort(key=lambda a: (a["status"] != "working", -a["last"]))
+            lb = {"src": s["id"], "lid": c["id"], "aid": None, "who": None, "job": "lead", "task": lead["title"]}
+            events.append({**lb, "at": lead["start"], "kind": "on"})
+            if lead["status"] == "idle":  # Antigravity 没有会话登记，不在运行就当作已完成
+                lead["status"] = "done"
+            if lead["status"] in ("done", "stopped"):
+                events.append({**lb, "at": lead["last"], "kind": lead["status"]})
+            leads.append(lead)
+            ss["sessions"] += 1
+            ss["agents"] += len(lead["agents"])
+            if lead["status"] in ("working", "idle"):
+                ss["online"] += 1
+            if lead["status"] == "working" or any(x["status"] == "working" for x in lead["agents"]):
+                ss["working"] += 1
 
     # 主会话代号去重：按开始时间先到先得，撞名则顺延
     used: set[str] = set()
