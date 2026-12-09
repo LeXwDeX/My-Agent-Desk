@@ -99,6 +99,25 @@ class CodexMtimeTest(unittest.TestCase):
             os.utime(old, (time.time() + 5, time.time() + 5))  # 旧日期目录里的会话刚被 resume
             self.assertEqual(quota.codex_quota(d, NOW)["windows"][0]["used"], 90.0)
 
+    def test_walk_skips_symlinks_and_deep_dirs(self):
+        quota._CODEX_CACHE.clear()
+        s = NOW // 1000
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            real = d / "sessions/2026/12/01/rollout-2026-12-01T01-00-00-a.jsonl"
+            real.parent.mkdir(parents=True)
+            real.write_text(tc("2027-01-15T07:00:00.000Z", 10, 10, s + 100, s + 200000) + "\n")
+            out = d / "elsewhere"
+            out.mkdir()
+            (out / "rollout-x.jsonl").write_text(tc("2027-01-15T09:00:00.000Z", 90, 90, s + 100, s + 200000) + "\n")
+            (d / "sessions/2026/12/02").symlink_to(out, target_is_directory=True)  # 符号链接目录不跟随
+            (d / "sessions/2026/12/01/rollout-link.jsonl").symlink_to(out / "rollout-x.jsonl")  # 符号链接文件不收
+            deep = d / "sessions/a/b/c/d/e/rollout-deep.jsonl"  # 超出深度（同 deck-push）
+            deep.parent.mkdir(parents=True)
+            deep.write_text(tc("2027-01-15T09:00:00.000Z", 80, 80, s + 100, s + 200000) + "\n")
+            self.assertEqual(quota._codex_recent_files(d), [real])
+            self.assertEqual(quota.codex_quota(d, NOW)["windows"][0]["used"], 10.0)
+
 
 STATUS = {"userStatus": {"name": "不读", "email": "不读", "userTier": {"name": "Google AI Pro"},
                          "cascadeModelConfigData": {"clientModelConfigs": [
@@ -137,6 +156,28 @@ class AgyTest(unittest.TestCase):
             self.assertIsNone(quota._agy_endpoint(d))
             w({"pid": os.getpid(), "httpPort": 1000, "csrfToken": "a b\r\nHost: x"})
             self.assertIsNone(quota._agy_endpoint(d))
+            w({"pid": os.getpid(), "httpPort": 1000, "csrfToken": "tök"})  # 非 ASCII 令牌与 deck-push 一样拒收
+            self.assertIsNone(quota._agy_endpoint(d))
+            w([1, 2])  # 不是对象
+            self.assertIsNone(quota._agy_endpoint(d))
+
+
+class IsolationTest(unittest.TestCase):
+    def test_one_bad_source_does_not_hide_others(self):
+        quota._CODEX_CACHE.clear()
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "claude").mkdir()
+            (d / "claude" / quota.CLAUDE_FILE).write_text(json.dumps(
+                {"at": NOW, "rate_limits": {"five_hour": {"used_percentage": 5, "resets_at": NOW // 1000 + 600}}}))
+            bad = d / "codex/sessions/2026/12/09/rollout-x.jsonl.zst"
+            bad.parent.mkdir(parents=True)
+            bad.write_bytes(b"not zstd")  # Python 3.14+ 会真的去解压：ZstdError 不能冒出去
+            (d / "bad-claude").mkdir()
+            (d / "bad-claude" / quota.CLAUDE_FILE).write_text('{"at": NaN, "rate_limits": {"five_hour": {}}}')
+            q = quota.collect([{"id": "cli", "dir": str(d / "claude")}, {"id": "codex", "dir": str(d / "codex"), "kind": "codex"},
+                               {"id": "x", "dir": str(d / "bad-claude")}], NOW)
+            self.assertEqual([x["id"] for x in q], ["cli"])
 
 
 class HubTest(unittest.TestCase):

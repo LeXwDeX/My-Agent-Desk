@@ -318,7 +318,7 @@ function quotaReset(at, now, est){                                      // 重�
   const t=quotaNum(at); if(t==null) return est?"窗口未开始":"";   // est 且无重置点 = 当前没有进行中的窗口（短窗口从首次使用起算）
   const d=t-now, pre=est?"约 ":"";
   if(d<=0) return "已过重置时间";
-  if(d>QUOTA_FAR_MS){ const x=new Date(t), p=n=>String(n).padStart(2,"0"); return pre+QUOTA_DAYS[x.getDay()]+" "+p(x.getHours())+":"+p(x.getMinutes())+" 重置" }
+  if(d>QUOTA_FAR_MS){ const x=new Date(t), p=n=>String(n).padStart(2,"0"); return pre+(d>6*864e5?(x.getMonth()+1)+"/"+x.getDate()+" ":"")+QUOTA_DAYS[x.getDay()]+" "+p(x.getHours())+":"+p(x.getMinutes())+" 重置" }   // 6 天以上带上日期，免得看成本周
   const m=Math.floor(d/60e3);
   if(m<1) return pre+"不到 1 分钟后重置";
   if(m<60) return pre+m+" 分后重置";

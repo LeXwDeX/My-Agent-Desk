@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -179,17 +179,29 @@ fn codex_windows(rl: &Value, now_ms: i64) -> Vec<Window> {
 fn read_tail(path: &Path, size: u64) -> io::Result<Vec<u8>> {
     let is_zst = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".zst"));
     if is_zst {
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(File::open(path)?).map_err(io::Error::other)?;
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        // 一个 .zst 可以由多个帧拼接而成（StreamingDecoder 只解一帧），逐帧解到文件结束，同 Python 的 zstd.open
+        let mut src = io::BufReader::new(File::open(path)?);
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 1 << 20];
-        loop {
-            let n = dec.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > 2 * CODEX_TAIL {
-                buf.drain(..buf.len() - 2 * CODEX_TAIL);
+        while !src.fill_buf()?.is_empty() {
+            let mut dec = match ruzstd::decoding::StreamingDecoder::new(&mut src) {
+                Ok(d) => d,
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                    io::copy(&mut (&mut src).take(u64::from(length)), &mut io::sink())?;
+                    continue;
+                }
+                Err(e) => return Err(io::Error::other(e)), // 坏帧或尾部垃圾：整份按读不了处理，同 Python（ZstdError）
+            };
+            loop {
+                let n = dec.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 2 * CODEX_TAIL {
+                    buf.drain(..buf.len() - 2 * CODEX_TAIL);
+                }
             }
         }
         if buf.len() >= 2 * CODEX_TAIL {
@@ -213,7 +225,9 @@ fn read_tail(path: &Path, size: u64) -> io::Result<Vec<u8>> {
 }
 
 fn codex_last_limits(path: &Path, size: u64, _prev: Option<(u64, &Option<CodexLimits>)>) -> io::Result<Option<CodexLimits>> {
-    let data = read_tail(path, size)?;
+    // 读不了（坏的 / 未写完的 .zst 等）按“没有快照”缓存到文件变化为止，同 Python；
+    // 返回 Err 会让 FileCache 不缓存，每轮重新整份解压并把“跳过文件”计数刷高
+    let Ok(data) = read_tail(path, size) else { return Ok(None) };
     for ln in data.split(|b| *b == b'\n').rev() {
         if !ln.windows(11).any(|w| w == b"rate_limits") {
             continue;
@@ -234,19 +248,21 @@ fn is_rollout(name: &str) -> bool {
 }
 
 /// 目录树里的 rollout 文件，带 (mtime 纳秒, 文件名)；深度限制防止异常目录结构
+/// 不跟随符号链接，只收普通文件；类型取自目录项，只对 rollout 文件 stat（每轮都会走一遍整棵树）。
+/// 与 Python 的 _walk_rollouts 口径一致。
 fn walk_rollouts(dir: &Path, depth: u8, out: &mut Vec<((i64, String), PathBuf)>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
-        let path = e.path();
-        let Ok(m) = e.metadata() else { continue };
-        if m.is_dir() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
             if depth > 0 {
-                walk_rollouts(&path, depth - 1, out);
+                walk_rollouts(&e.path(), depth - 1, out);
             }
-        } else if m.is_file() {
+        } else if t.is_file() {
             let name = e.file_name().to_string_lossy().into_owned();
             if is_rollout(&name) {
-                out.push(((m.mtime() * 1_000_000_000 + m.mtime_nsec(), name), path));
+                let Ok(m) = e.metadata() else { continue };
+                out.push(((m.mtime() * 1_000_000_000 + m.mtime_nsec(), name), e.path()));
             }
         }
     }
@@ -565,10 +581,22 @@ mod tests {
     }
 
     #[test]
-    fn codex_reads_zst_and_ignores_garbage() {
-        let d = tmp("zst");
-        // 手造一个最小的 zstd 帧：raw block，内容是一行 token_count
-        let line = tc("2027-01-15T08:00:01.000Z", 5.0, 6.0, NOW / 1000 + 100, NOW / 1000 + 200_000).to_string() + "\n";
+    fn codex_walk_skips_symlinks_and_deep_dirs() {
+        let d = tmp("codex-walk");
+        let now_s = NOW / 1000;
+        let real = rollout(&d, "sessions/2026/12/01/rollout-2026-12-01T01-00-00-a.jsonl", &[tc("2027-01-15T07:00:00.000Z", 10.0, 10.0, now_s + 100, now_s + 200_000)]);
+        let out = rollout(&d, "elsewhere/rollout-x.jsonl", &[tc("2027-01-15T09:00:00.000Z", 90.0, 90.0, now_s + 100, now_s + 200_000)]);
+        std::os::unix::fs::symlink(out.parent().unwrap(), d.join("sessions/2026/12/02")).unwrap(); // 符号链接目录不跟随
+        std::os::unix::fs::symlink(&out, d.join("sessions/2026/12/01/rollout-link.jsonl")).unwrap(); // 符号链接文件不收
+        rollout(&d, "sessions/a/b/c/d/e/rollout-deep.jsonl", &[tc("2027-01-15T09:00:00.000Z", 80.0, 80.0, now_s + 100, now_s + 200_000)]); // 超出深度（同 Python）
+        assert_eq!(codex_recent_files(&d), vec![real]);
+        let mut c = FileCache::new();
+        assert_eq!(codex_quota(&d, NOW, &mut c).unwrap().windows[0].used, Some(10.0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 手造一个最小的 zstd 帧：raw block，内容原样
+    fn raw_frame(line: &str) -> Vec<u8> {
         assert!((256..65_791).contains(&line.len()));
         let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x60]; // magic + FHD(single segment, FCS 2 字节，值 = 长度 - 256)
         frame.extend_from_slice(&((line.len() - 256) as u16).to_le_bytes());
@@ -576,6 +604,41 @@ mod tests {
         let bh = ((line.len() as u32) << 3) | 1;
         frame.extend_from_slice(&bh.to_le_bytes()[..3]);
         frame.extend_from_slice(line.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn codex_zst_multi_frame_reads_last_frame() {
+        let d = tmp("zst-multi");
+        let a = tc("2027-01-15T08:00:01.000Z", 5.0, 6.0, NOW / 1000 + 100, NOW / 1000 + 200_000).to_string() + "\n";
+        let b = tc("2027-01-15T09:00:01.000Z", 55.0, 66.0, NOW / 1000 + 100, NOW / 1000 + 200_000).to_string() + "\n";
+        let mut data = raw_frame(&a);
+        data.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]); // 夹一个 skippable 帧
+        data.extend(raw_frame(&b));
+        let p = d.join("sessions/2026/12/09/rollout-2026-12-09T09-00-00-m.jsonl.zst");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, &data).unwrap();
+        let mut c = FileCache::new();
+        let q = codex_quota(&d, NOW, &mut c).unwrap();
+        assert_eq!(q.windows[0].used, Some(55.0));
+        // 坏文件按“没有快照”缓存，不算读取失败
+        let bad = d.join("sessions/2026/12/09/rollout-bad.jsonl.zst");
+        fs::write(&bad, b"not zstd").unwrap();
+        assert!(matches!(codex_last_limits(&bad, 8, None), Ok(None)));
+        // 有效帧之后跟着垃圾：整份按读不了处理，同 Python（ZstdError）
+        let mut tail = raw_frame(&b);
+        tail.extend_from_slice(b"garbage-trailing");
+        let g = d.join("sessions/2026/12/09/rollout-garbage.jsonl.zst");
+        fs::write(&g, &tail).unwrap();
+        assert!(read_tail(&g, tail.len() as u64).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_reads_zst_and_ignores_garbage() {
+        let d = tmp("zst");
+        let line = tc("2027-01-15T08:00:01.000Z", 5.0, 6.0, NOW / 1000 + 100, NOW / 1000 + 200_000).to_string() + "\n";
+        let frame = raw_frame(&line);
         let p = d.join("sessions/2026/12/09/rollout-2026-12-09T09-00-00-z.jsonl.zst");
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, &frame).unwrap();

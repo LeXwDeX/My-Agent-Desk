@@ -92,8 +92,8 @@ def claude_quota(cfg: Path, now_ms: int) -> dict | None:
     except (OSError, ValueError):
         return None
     rl = raw.get("rate_limits") if isinstance(raw, dict) else None
-    at = raw.get("at") if isinstance(raw, dict) else None
-    if not isinstance(rl, dict) or not isinstance(at, (int, float)) or isinstance(at, bool):
+    at = _num(raw.get("at")) if isinstance(raw, dict) else None  # json.loads 认 NaN / Infinity，int() 会抛错
+    if not isinstance(rl, dict) or at is None:
         return None
     wins = []
     for key, (label, length) in CLAUDE_WINDOWS.items():
@@ -140,9 +140,12 @@ def _read_tail(path: Path, size: int) -> bytes | None:
             except ImportError:
                 return None
             buf = b""
-            with zstd.open(path, "rb") as f:
-                while chunk := f.read(1 << 20):
-                    buf = (buf + chunk)[-2 * CODEX_TAIL:]
+            try:
+                with zstd.open(path, "rb") as f:
+                    while chunk := f.read(1 << 20):
+                        buf = (buf + chunk)[-2 * CODEX_TAIL:]
+            except zstd.ZstdError:  # 坏的压缩件：ZstdError 直接继承 Exception，不在下面的列表里
+                return None
             return buf[buf.find(b"\n") + 1:] if len(buf) >= 2 * CODEX_TAIL else buf
         with path.open("rb") as f:
             if size > CODEX_TAIL:
@@ -182,6 +185,26 @@ def _codex_last_limits(path: Path) -> dict | None:
     return out
 
 
+def _walk_rollouts(d: str, depth: int, out: list[tuple[int, str, Path]]) -> None:
+    """目录树里的 rollout 文件 (mtime 纳秒, 文件名, 路径)。不跟随符号链接，只收普通文件，深度有限；
+    类型取自目录项，只对 rollout 文件 stat（每轮都会走一遍整棵树）。与 deck-push 的 walk_rollouts 口径一致。"""
+    try:
+        with os.scandir(d) as it:
+            ents = list(it)
+    except OSError:
+        return
+    for e in ents:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                if depth > 0:
+                    _walk_rollouts(e.path, depth - 1, out)
+            elif e.is_file(follow_symlinks=False) and e.name.startswith("rollout-") and (
+                    e.name.endswith(".jsonl") or e.name.endswith(".jsonl.zst")):
+                out.append((e.stat(follow_symlinks=False).st_mtime_ns, e.name, Path(e.path)))
+        except OSError:
+            continue
+
+
 def _codex_recent_files(root: Path) -> list[Path]:
     """最近有写入的 rollout：sessions/ 与 archived_sessions/ 里各取修改时间最近的几个。
     按 mtime 而不是日期目录挑——被 resume 的旧会话会把最新的限额快照写进旧日期目录。
@@ -189,14 +212,7 @@ def _codex_recent_files(root: Path) -> list[Path]:
     out: list[Path] = []
     for sub in ("sessions", "archived_sessions"):
         found: list[tuple[int, str, Path]] = []
-        for dp, _dirs, names in os.walk(root / sub):
-            for n in names:
-                if n.startswith("rollout-") and (n.endswith(".jsonl") or n.endswith(".jsonl.zst")):
-                    f = Path(dp) / n
-                    try:
-                        found.append((f.stat().st_mtime_ns, n, f))
-                    except OSError:
-                        continue
+        _walk_rollouts(str(root / sub), 4, found)
         found.sort(key=lambda t: (t[0], t[1]), reverse=True)
         out += [t[2] for t in found[:CODEX_FILES]]
     return out
@@ -238,10 +254,12 @@ def _agy_endpoint(root: Path) -> tuple[int, str] | None:
             h = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(h, dict):
+            continue
         port, tok, pid = h.get("httpPort"), h.get("csrfToken"), h.get("pid")
         if not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
             continue
-        if not (isinstance(tok, str) and 0 < len(tok) <= 128 and re.fullmatch(r"[\w.\-]+", tok)):
+        if not (isinstance(tok, str) and 0 < len(tok) <= 128 and re.fullmatch(r"[\w.\-]+", tok, re.ASCII)):  # 与 deck-push 一致，只收 ASCII
             continue
         if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
             continue
@@ -327,17 +345,20 @@ def collect(sources: list[dict], now_ms: int | None = None) -> list[dict]:
     for s in sources:
         kind = s.get("kind")
         root = Path(os.path.expanduser(s["dir"]))
-        if kind == "antigravity":
-            q, label = agy_quota(root, now_ms), s.get("label") or "Antigravity"
-        elif kind == "codex":
-            q, label = codex_quota(root, now_ms), s.get("label") or "Codex"
-        elif not kind:  # 缺省或空字符串都按 Claude 目录处理（与 scan() 和 deck-push 一致）
-            if s["dir"] in seen_dirs:
+        try:  # 单个订阅出错只让它自己缺席，不连累其它订阅
+            if kind == "antigravity":
+                q, label = agy_quota(root, now_ms), s.get("label") or "Antigravity"
+            elif kind == "codex":
+                q, label = codex_quota(root, now_ms), s.get("label") or "Codex"
+            elif not kind:  # 缺省或空字符串都按 Claude 目录处理（与 scan() 和 deck-push 一致）
+                if s["dir"] in seen_dirs:
+                    continue
+                seen_dirs.add(s["dir"])
+                q = claude_quota(root, now_ms)
+                label = "Claude" if s["dir"].rstrip("/") == "~/.claude" else (s.get("label") or "Claude")
+            else:
                 continue
-            seen_dirs.add(s["dir"])
-            q = claude_quota(root, now_ms)
-            label = "Claude" if s["dir"].rstrip("/") == "~/.claude" else (s.get("label") or "Claude")
-        else:
+        except Exception:  # noqa: BLE001
             continue
         if q:
             out.append({"id": s["id"], "label": label, **q})

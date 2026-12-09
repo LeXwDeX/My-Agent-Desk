@@ -82,6 +82,8 @@ for (const file of ["index.html", "classic.html"]) {
     assert.equal(quotaReset(sun, NOW, false), "周日 21:17 重置");
     assert.equal(quotaReset(sun, NOW, true), "约 周日 21:17 重置");
     assert.equal(quotaReset(new Date(2026, 11, 14, 9, 5).getTime(), NOW, false), "周一 09:05 重置");
+    // 6 天以上带日期，免得 10 天后的周六被看成本周六
+    assert.equal(quotaReset(new Date(2026, 11, 19, 8, 0).getTime(), NOW, false), "12/19 周六 08:00 重置");
   });
 
   test(file + "：陈旧快照", () => {

@@ -101,6 +101,8 @@ def command_for(chain: str | None) -> str:
 
 
 def install(cfg: Path) -> None:
+    if not cfg.is_dir():
+        raise SystemExit(f"没有找到 Claude Code 配置目录 {cfg}，跳过 statusLine 配置")
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
     if not (INSTALLED.exists() and Path(__file__).resolve() == INSTALLED.resolve()):  # 用已安装的副本执行 install 时不自拷贝
         shutil.copyfile(__file__, INSTALLED)
