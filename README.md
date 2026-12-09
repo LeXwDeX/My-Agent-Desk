@@ -191,6 +191,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `id` | 档位 id，须匹配 `^[a-z0-9_-]{1,24}$` |
 | `label` | 显示名 |
 | `dir` | 该档位的配置目录，支持 `~` |
+| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”） |
 | `entry` | 按会话 `entrypoint` 过滤：`null` 不过滤，`"x"` 等于 x，`"!x"` 不等于 x。同一目录下多个档位按列表顺序匹配，先匹配到的生效 |
 | `model_label` | 可选，强制该档位统一显示的模型名。默认不设：原样显示调用时用的模型名（transcript 的 `requestedModel`，如 `qwen-max[1m]`），旧记录没有该字段时显示 `message.model` |
 
@@ -209,6 +210,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `cli` | claude | `~/.claude` | `!claude-desktop` | - |
 | `ds` | claude-ds | `~/.claude-deepseek` | 不过滤 | - |
 | `qwen` | claude-qwen | `~/.claude-qwen` | 不过滤 | - |
+| `agy` | Antigravity | `~/.gemini/antigravity` | `kind: "antigravity"`，不适用 | - |
 
 新增档位后，为新 `id` 加上颜色，否则会使用默认灰色。`index.html` 需改三处：
 
@@ -238,6 +240,16 @@ docker compose -f docker-compose.local.yml up -d --build
 - Claude App 会话元数据（`DECK_APP_SESSIONS_DIR` 下的 `local_*.json`）：只取 `isArchived` 与关联的 CLI 会话 id，已归档的会话不显示。
 
 大文件只读头尾部分，并按 (mtime, size) 缓存解析结果。
+
+### Antigravity 档位
+
+档位带 `"kind": "antigravity"` 时不按 Claude 的目录结构扫描，改读 Antigravity 的数据目录（`dir`，默认 `~/.gemini/antigravity`），全程 SQLite 只读（`mode=ro`），local 模式（`server.py`）与推送采集器 `deck-push` 口径一致（`deck-push` 用 `rusqlite` 内嵌 SQLite，构建需要 C 编译器，`rust:alpine` 镜像已带）：
+
+- `conversation_summaries.db`：会话标题、工作区（项目名取最后一段目录）、最后修改时间、运行状态、父会话（有父会话的当子 agent 挂到父会话下）；创建时间取 `raw_summary` 里的创建时间字段。
+- `annotations/<id>.pbtxt`：含 `archived:true` 的会话不显示。
+- `conversations/<id>.db`：`gen_metadata` 里最近一次调用用的模型名；`steps` 里最近一次工具调用的工具名，以及最近一条 `toolSummary` 作为“最后动作”。会话库在 90 秒内有写入视为正在工作。
+
+Antigravity 没有进程登记，没在运行的会话一律算“已完成”。数据格式是私有的、无文档，字段解析失败时对应信息留空，不影响其它档位。`deck-push` 开启 `--redact` 时，Antigravity 的标题只用项目名，不上报子 agent 任务描述和最后动作。Linux 容器版推送的 compose 里 `DECK_SOURCES` 是显式列表，要采 Antigravity 需自行加一项 `{"id":"agy","label":"Antigravity","dir":"/data/agy","kind":"antigravity"}`，并只读挂载 `conversation_summaries.db`（含 `-wal`/`-shm`）、`conversations/` 与 `annotations/`，不要挂整个目录（`daemon/` 里有本地接口的令牌）。
 
 ### 主会话
 

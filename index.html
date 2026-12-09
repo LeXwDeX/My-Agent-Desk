@@ -20,7 +20,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#0c0d10; --panel:#131418; --panel2:#17181d; --line:#22242b; --line2:#2c2f37;
   --text:#ebe7df; --dim:#8b877f; --faint:#5b5852;
   --work:#ff9a3c; --idle:#e8c46a; --done:#6fcf8a; --stop:#8c93a3; --fail:#ff6b6b;
-  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff;
+  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8;
   --accent:#ffd166; --av:#1d1f25;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
@@ -29,7 +29,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#f2efe8; --panel:#ffffff; --panel2:#faf8f3; --line:#e6e1d6; --line2:#d5cfc2;
   --text:#24221e; --dim:#6b665d; --faint:#9d978b;
   --work:#dd6c0b; --idle:#a47d06; --done:#23935a; --stop:#6c7484; --fail:#d63c3c;
-  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc;
+  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc; --agy:#12887e;
   --accent:#f0a800; --av:#efece6;
 }
 /* ============ 原泳道看板样式（颜色全部走主题变量） ============ */
@@ -454,7 +454,7 @@ const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff"};
+const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
 const srcHex = id => SRC_HEX[String(id || "").split("@")[0]] || "#5b9dff";
 const DEV_HEX = ["#5b9dff", "#e08a5f", "#4fbf7a", "#a884ff", "#ff7aa8", "#3cc3b8", "#f0a35e", "#7aa2ff"];
 const JOB_HEX = ["#ff9a3c", "#5b9dff", "#4fbf7a", "#a884ff", "#e8b84a", "#3cc3b8", "#ff7aa8", "#8cc152", "#f08a4b", "#7aa2ff"];
@@ -2791,8 +2791,8 @@ function projLabel(n){ return String(n).replace(/_+/g, " ").trim().toUpperCase()
 /* 原泳道看板（顶部统计 / 档位 / 排班泳道 / 日志 / 跑马灯），包成模块以免与体素场景的全局名冲突 */
 const Deck = (() => {
 const $ = id => document.getElementById(id);
-const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)"};
-const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff"};
+const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)"};
+const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
 const JOB_PALETTE = ["#ff9a3c","#5b9dff","#6fcf8a","#a884ff","#e8c46a","#4fd1c5","#ff7aa8","#9ccc65","#f0a35e","#7aa2ff"];
 const KIND_LABEL = {on:"ON DUTY", finished:"FINISHED", done:"DONE", stopped:"STOPPED", failed:"FAILED"};
 const ST_LABEL = {working:"WORKING", idle:"IDLE", finished:IC.check+" FINISHED", done:IC.check+" DONE", stopped:IC.stop+" STOPPED", failed:IC.close+" FAILED"};

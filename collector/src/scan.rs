@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::antigravity::{self, Detail};
 use crate::timefmt::iso_ms;
 
 type Obj = Map<String, Value>;
@@ -541,16 +542,16 @@ type SummarizeFn<T> = fn(&Path, u64, Option<(u64, &T)>) -> io::Result<T>;
 
 /// 按 (mtime_ns, size) 缓存单个 jsonl 的解析摘要；每轮结束清理本轮未访问的项。
 /// 文件变化时把上一次的摘要交给摘要函数（用于追加写时沿用 reply）。
-struct FileCache<T: Clone> {
+pub(crate) struct FileCache<T: Clone> {
     d: HashMap<PathBuf, ((i64, i64, u64), T)>,
     seen: HashSet<PathBuf>,
 }
 
 impl<T: Clone> FileCache<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         FileCache { d: HashMap::new(), seen: HashSet::new() }
     }
-    fn get(&mut self, path: &Path, m: &fs::Metadata, f: SummarizeFn<T>) -> Option<T> {
+    pub(crate) fn get(&mut self, path: &Path, m: &fs::Metadata, f: SummarizeFn<T>) -> Option<T> {
         let sig = (m.mtime(), m.mtime_nsec(), m.size());
         self.seen.insert(path.to_path_buf());
         let prev = self.d.get(path);
@@ -571,7 +572,7 @@ impl<T: Clone> FileCache<T> {
             }
         }
     }
-    fn sweep(&mut self) {
+    pub(crate) fn sweep(&mut self) {
         let seen = std::mem::take(&mut self.seen);
         self.d.retain(|k, _| seen.contains(k));
     }
@@ -587,10 +588,13 @@ pub struct Source {
     pub entry: Value, // null = 不过滤；"x" = 等于；"!x" = 不等于
     /// 设置后该档位下 lead 与 agents 的 model 一律替换为此值；默认档位都不设，显示调用时用的模型名（requestedModel）
     pub model_label: Option<String>,
+    /// 档位类型：None = Claude Code 目录结构；Some("antigravity") = Antigravity 数据目录（SQLite）
+    pub kind: Option<String>,
 }
 
 pub fn default_sources() -> Vec<Source> {
     let mk = |id: &str, label: &str, dir: &str, entry: Option<&str>, model_label: Option<&str>| Source {
+        kind: None,
         id: id.into(),
         label: Value::String(label.into()),
         dir: dir.into(),
@@ -602,6 +606,7 @@ pub fn default_sources() -> Vec<Source> {
         mk("cli", "claude", "~/.claude", Some("!claude-desktop"), None),
         mk("ds", "claude-ds", "~/.claude-deepseek", None, None),
         mk("qwen", "claude-qwen", "~/.claude-qwen", None, None),
+        Source { kind: Some("antigravity".into()), ..mk("agy", "Antigravity", "~/.gemini/antigravity", None, None) },
     ]
 }
 
@@ -620,6 +625,7 @@ pub fn parse_sources(s: &str) -> Result<Vec<Source>, String> {
                 dir: dir.into(),
                 entry: o.get("entry").cloned().unwrap_or(Value::Null),
                 model_label: o.get("model_label").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+                kind: o.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
             })
         })
         .collect()
@@ -833,12 +839,13 @@ pub struct Scanner {
     sess_cache: FileCache<SessInfo>,
     sub_cache: FileCache<SubInfo>,
     app_cache: FileCache<AppMeta>,
+    agy_cache: FileCache<Detail>,
 }
 
 impl Scanner {
     pub fn new(conf: Config) -> Self {
         let (names, lead_names) = name_pools();
-        Scanner { conf, names, lead_names, sess_cache: FileCache::new(), sub_cache: FileCache::new(), app_cache: FileCache::new() }
+        Scanner { conf, names, lead_names, sess_cache: FileCache::new(), sub_cache: FileCache::new(), app_cache: FileCache::new(), agy_cache: FileCache::new() }
     }
 
     /// 在 Claude App 里已归档的 CLI 会话 id。同一 id 也出现在未归档的 App 会话里时不算归档。
@@ -859,6 +866,111 @@ impl Scanner {
         out
     }
 
+    /// Antigravity 档位：口径同 server.py 里的 antigravity 分支。没有进程登记，不在运行的会话一律算已完成。
+    fn scan_antigravity(&mut self, s: &Source, horizon: f64, leads: &mut Vec<Lead>, events: &mut Vec<Event>, src_stats: &mut Vec<SrcStat>) {
+        let st = SrcStat { id: s.id.clone(), label: s.label.clone(), dir: s.dir.clone(), online: 0, working: 0, sessions: 0, agents: 0 };
+        match src_stats.iter_mut().find(|x| x.id == s.id) {
+            Some(x) => *x = st,
+            None => src_stats.push(st),
+        }
+        let fixed_model = s.model_label.as_ref().map(|m| Value::String(m.clone()));
+        let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::String);
+        let redact = self.conf.redact;
+        let groups = antigravity::collect(&expand_user(&s.dir), horizon, now_f(), &mut self.agy_cache);
+        for g in groups {
+            let c = g.lead;
+            let title = if c.title.is_empty() { c.project.clone() } else { c.title.clone() };
+            let lead_name = pick(&self.lead_names, &format!("{}{}", s.id, c.id)).to_owned();
+            let mut lead = Lead {
+                id: c.id.clone(),
+                src: s.id.clone(),
+                name: lead_name.clone(),
+                title: Value::String(if redact { c.project.clone() } else { title.clone() }),
+                project: c.project.clone(),
+                branch: Value::Null,
+                model: fixed_model.clone().unwrap_or_else(|| opt(&c.detail.model)),
+                pid: Value::Null,
+                status: c.status,
+                start: c.start,
+                last: Num::I(c.last),
+                reply: if redact { Value::Null } else { opt(&c.detail.reply) },
+                tool: opt(&c.detail.tool),
+                agents: Vec::new(),
+                face: lead_name,
+            };
+            for x in g.agents {
+                let status: &'static str = match x.status {
+                    "working" => "working",
+                    "stopped" => "stopped",
+                    _ => "finished",
+                };
+                let name = pick(&self.names, &x.id).to_owned();
+                let typ = Value::String(if x.agent_name.is_empty() { "agent".into() } else { x.agent_name.clone() });
+                let task = if redact { Value::Null } else { Value::String(x.title.clone()) };
+                let ev = |at: i64, kind: &'static str| Event {
+                    src: s.id.clone(),
+                    lid: c.id.clone(),
+                    aid: Some(x.id.clone()),
+                    who: Some(name.clone()),
+                    job: typ.clone(),
+                    task: task.clone(),
+                    at: Num::I(at),
+                    kind,
+                    lead: None,
+                };
+                events.push(ev(x.start, "on"));
+                if status != "working" {
+                    events.push(ev(x.last, status));
+                }
+                if status == "working" && lead.status == "idle" {
+                    lead.status = "working";
+                }
+                lead.agents.push(Agent {
+                    id: x.id.clone(),
+                    name: name.clone(),
+                    typ: typ.clone(),
+                    task: task.clone(),
+                    model: fixed_model.clone().unwrap_or_else(|| opt(&x.detail.model)),
+                    bg: true,
+                    status,
+                    start: x.start,
+                    last: x.last,
+                    reply: if redact { Value::Null } else { opt(&x.detail.reply) },
+                    tool: opt(&x.detail.tool),
+                });
+            }
+            if lead.status == "idle" {
+                lead.status = "done";
+            }
+            let lev = |at: i64, kind: &'static str| Event {
+                src: s.id.clone(),
+                lid: c.id.clone(),
+                aid: None,
+                who: None,
+                job: Value::String("lead".into()),
+                task: if redact { Value::Null } else { Value::String(title.clone()) },
+                at: Num::I(at),
+                kind,
+                lead: None,
+            };
+            events.push(lev(lead.start, "on"));
+            if matches!(lead.status, "done" | "stopped") {
+                events.push(lev(c.last, lead.status));
+            }
+            if let Some(ss) = src_stats.iter_mut().find(|x| x.id == s.id) {
+                ss.sessions += 1;
+                ss.agents += lead.agents.len() as u64;
+                if matches!(lead.status, "working" | "idle") {
+                    ss.online += 1;
+                }
+                if lead.status == "working" || lead.agents.iter().any(|x| x.status == "working") {
+                    ss.working += 1;
+                }
+            }
+            leads.push(lead);
+        }
+    }
+
     pub fn scan(&mut self, sources: &[Source], hours: f64) -> State {
         let now = (now_f() * 1000.0) as i64;
         let horizon = now_f() - hours * 3600.0;
@@ -869,7 +981,7 @@ impl Scanner {
 
         // 按 dir 原样分组，保持首次出现顺序
         let mut by_dir: Vec<(String, Vec<&Source>)> = Vec::new();
-        for s in sources {
+        for s in sources.iter().filter(|s| s.kind.as_deref() != Some("antigravity")) {
             match by_dir.iter_mut().find(|(d, _)| *d == s.dir) {
                 Some((_, v)) => v.push(s),
                 None => by_dir.push((s.dir.clone(), vec![s])),
@@ -1085,6 +1197,10 @@ impl Scanner {
         }
         self.sess_cache.sweep();
         self.sub_cache.sweep();
+        for s in sources.iter().filter(|s| s.kind.as_deref() == Some("antigravity")) {
+            self.scan_antigravity(s, horizon, &mut leads, &mut events, &mut src_stats);
+        }
+        self.agy_cache.sweep();
 
         // 主会话代号去重：按开始时间先到先得，撞名则顺延
         let ln = &self.lead_names;
