@@ -233,39 +233,35 @@ fn is_rollout(name: &str) -> bool {
     name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
 }
 
-fn subdirs(p: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(p) else { return Vec::new() };
-    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|d| d.is_dir()).collect();
-    v.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    v
-}
-
-fn day_files(d: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(d) else { return Vec::new() };
-    let mut v: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|f| f.is_file() && f.file_name().and_then(|n| n.to_str()).is_some_and(is_rollout))
-        .collect();
-    v.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    v
-}
-
-/// sessions/YYYY/MM/DD/ 按日期目录倒序取几个，加上 archived_sessions/ 里按文件名（含时间）倒序的几个
-fn codex_recent_files(root: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    'outer: for y in subdirs(&root.join("sessions")) {
-        for m in subdirs(&y) {
-            for d in subdirs(&m) {
-                out.extend(day_files(&d));
-                if out.len() >= CODEX_FILES {
-                    break 'outer;
-                }
+/// 目录树里的 rollout 文件，带 (mtime 纳秒, 文件名)；深度限制防止异常目录结构
+fn walk_rollouts(dir: &Path, depth: u8, out: &mut Vec<((i64, String), PathBuf)>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_dir() {
+            if depth > 0 {
+                walk_rollouts(&path, depth - 1, out);
+            }
+        } else if m.is_file() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_rollout(&name) {
+                out.push(((m.mtime() * 1_000_000_000 + m.mtime_nsec(), name), path));
             }
         }
     }
-    out.truncate(CODEX_FILES);
-    out.extend(day_files(&root.join("archived_sessions")).into_iter().take(CODEX_FILES));
+}
+
+/// 最近有写入的 rollout：sessions/ 与 archived_sessions/ 里各取修改时间最近的几个。
+/// 按 mtime 而不是日期目录挑——被 resume 的旧会话会把最新的限额快照写进旧日期目录。
+fn codex_recent_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for sub in ["sessions", "archived_sessions"] {
+        let mut found = Vec::new();
+        walk_rollouts(&root.join(sub), 4, &mut found);
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        out.extend(found.into_iter().take(CODEX_FILES).map(|(_, p)| p));
+    }
     out
 }
 
@@ -548,6 +544,23 @@ mod tests {
         let b2 = codex_quota(&d, late, &mut c).unwrap();
         assert_eq!((b2.windows[0].used, b2.windows[0].resets_at, b2.windows[0].est), (Some(0.0), None, true));
         assert!(b2.windows[1].resets_at.unwrap() > late);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_picks_by_mtime_not_date_dir() {
+        let d = tmp("codex-mtime");
+        let now_s = NOW / 1000;
+        // 6 个较新日期目录的会话，各报 10%
+        for i in 0..6 {
+            rollout(&d, &format!("sessions/2026/12/0{}/rollout-2026-12-0{}T01-00-00-n{i}.jsonl", i + 1, i + 1), &[tc("2027-01-15T07:00:00.000Z", 10.0, 10.0, now_s + 100, now_s + 200_000)]);
+        }
+        // 较旧日期目录里的会话被 resume，写入了更晚的快照 90%，且 mtime 最新
+        std::thread::sleep(Duration::from_millis(20));
+        rollout(&d, "sessions/2026/11/01/rollout-2026-11-01T01-00-00-old.jsonl", &[tc("2027-01-15T09:00:00.000Z", 90.0, 90.0, now_s + 100, now_s + 200_000)]);
+        let mut c = FileCache::new();
+        let b = codex_quota(&d, NOW, &mut c).unwrap();
+        assert_eq!(b.windows[0].used, Some(90.0));
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -82,6 +83,23 @@ class CodexTest(unittest.TestCase):
             self.assertIsNone(quota.codex_quota(d / "none", NOW))
 
 
+class CodexMtimeTest(unittest.TestCase):
+    def test_resumed_old_session_wins(self):
+        quota._CODEX_CACHE.clear()
+        s = NOW // 1000
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for i in range(6):
+                p = d / f"sessions/2026/12/0{i + 1}/rollout-2026-12-0{i + 1}T01-00-00-n{i}.jsonl"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(tc("2027-01-15T07:00:00.000Z", 10, 10, s + 100, s + 200000) + "\n")
+            old = d / "sessions/2026/11/01/rollout-2026-11-01T01-00-00-old.jsonl"
+            old.parent.mkdir(parents=True, exist_ok=True)
+            old.write_text(tc("2027-01-15T09:00:00.000Z", 90, 90, s + 100, s + 200000) + "\n")
+            os.utime(old, (time.time() + 5, time.time() + 5))  # 旧日期目录里的会话刚被 resume
+            self.assertEqual(quota.codex_quota(d, NOW)["windows"][0]["used"], 90.0)
+
+
 STATUS = {"userStatus": {"name": "不读", "email": "不读", "userTier": {"name": "Google AI Pro"},
                          "cascadeModelConfigData": {"clientModelConfigs": [
                              {"label": "Gemini 4 Neon (High)", "quotaInfo": {"remainingFraction": 0.1, "resetTime": "2027-01-20T13:17:45Z"}},
@@ -136,6 +154,16 @@ class HubTest(unittest.TestCase):
         self.assertIs(c[0]["windows"][0]["est"], True)
         self.assertEqual(server.sanitize({**self.state([]), "quotas": "x"})["quotas"], [])
         self.assertEqual(server.sanitize({k: v for k, v in self.state([]).items() if k != "quotas"})["quotas"], [])
+
+    def test_skew_shifts_snapshot_time_but_not_reset_time(self):
+        h = server.Hub("x", 90)
+        real = int(time.time() * 1000)
+        q = [{"id": "codex", "label": "Codex", "plan": None, "at": real + 3_600_000,
+              "windows": [{"key": "p", "label": "5 小时", "used": 5, "resets_at": real + 7_200_000, "est": False}]}]
+        h.ingest("A", {**self.state(q), "now": real + 3_600_000})  # 设备时钟快 1 小时
+        got = h.get()["quotas"][0]
+        self.assertAlmostEqual(got["at"], real, delta=5000)
+        self.assertEqual(got["windows"][0]["resets_at"], real + 7_200_000)
 
     def test_hub_multi_device_names(self):
         h = server.Hub("x", 90)

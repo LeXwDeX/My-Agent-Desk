@@ -1027,9 +1027,6 @@ class Hub:
                 e["at"] += off
             for q in clean["quotas"]:
                 q["at"] += off
-                for w in q["windows"]:
-                    if w["resets_at"] is not None:
-                        w["resets_at"] += off
         with self.lock:
             self.devices[device] = {"state": clean, "at": time.time(), "skew": off}
             while len(self.devices) > MAX_DEVICES:  # 防止被灌入大量设备名

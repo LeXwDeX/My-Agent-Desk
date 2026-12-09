@@ -182,42 +182,23 @@ def _codex_last_limits(path: Path) -> dict | None:
     return out
 
 
-def _is_rollout(f: Path) -> bool:
-    return f.name.startswith("rollout-") and (f.name.endswith(".jsonl") or f.name.endswith(".jsonl.zst"))
-
-
 def _codex_recent_files(root: Path) -> list[Path]:
-    """最近的 rollout：sessions/YYYY/MM/DD/ 按日期目录倒序取几个，加上 archived_sessions/ 里按文件名（含时间）倒序的几个。
+    """最近有写入的 rollout：sessions/ 与 archived_sessions/ 里各取修改时间最近的几个。
+    按 mtime 而不是日期目录挑——被 resume 的旧会话会把最新的限额快照写进旧日期目录。
     完工的会话会被压缩成 .jsonl.zst，所以两种扩展名都收。"""
-    base = root / "sessions"
     out: list[Path] = []
-
-    def subdirs(p: Path) -> list[Path]:
-        try:
-            return sorted((d for d in p.iterdir() if d.is_dir()), reverse=True)
-        except OSError:
-            return []
-
-    def day_files(d: Path) -> list[Path]:
-        try:
-            return sorted((f for f in d.iterdir() if f.is_file() and _is_rollout(f)), key=lambda f: f.name, reverse=True)
-        except OSError:
-            return []
-
-    done = False
-    for y in subdirs(base):
-        for m in subdirs(y):
-            for d in subdirs(m):
-                out += day_files(d)
-                if len(out) >= CODEX_FILES:
-                    done = True
-                    break
-            if done:
-                break
-        if done:
-            break
-    out = out[:CODEX_FILES]
-    out += day_files(root / "archived_sessions")[:CODEX_FILES]
+    for sub in ("sessions", "archived_sessions"):
+        found: list[tuple[int, str, Path]] = []
+        for dp, _dirs, names in os.walk(root / sub):
+            for n in names:
+                if n.startswith("rollout-") and (n.endswith(".jsonl") or n.endswith(".jsonl.zst")):
+                    f = Path(dp) / n
+                    try:
+                        found.append((f.stat().st_mtime_ns, n, f))
+                    except OSError:
+                        continue
+        found.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        out += [t[2] for t in found[:CODEX_FILES]]
     return out
 
 
