@@ -16,7 +16,7 @@ const load = (file) => {
   assert.ok(hm, file + " 里找不到 h()");
   const sCol = (id) => "var(--" + String(id || "").split("@")[0] + ")";
   return new Function(hm[0] + "\nconst sCol=" + sCol.toString() + ";\n" + block(file) +
-    "\nreturn {quotaPct,quotaLevel,quotaReset,quotaAge,quotaHtml};")();
+    "\nreturn {quotaPct,quotaLevel,quotaReset,quotaAge,quotaHtml,quotaSort};")();
 };
 
 const MIN = 60e3, HOUR = 3600e3;
@@ -27,7 +27,7 @@ test("两个页面的 <quota> 段落一致", () => {
 });
 
 for (const file of ["index.html", "classic.html"]) {
-  const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml } = load(file);
+  const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml, quotaSort } = load(file);
   const mk = (over = {}, win = {}) => [{ id: "app", label: "Claude", plan: "max", at: NOW - MIN,
     windows: [{ key: "five_hour", label: "5 小时", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
 
@@ -68,12 +68,48 @@ for (const file of ["index.html", "classic.html"]) {
     assert.match(quotaHtml(mk({}, { used: 0, est: true, resets_at: NOW + 3 * HOUR }), NOW), /约 3 小时后重置/);
   });
 
-  test(file + "：est 且 resets_at 为 null → 窗口未开始，不显示倒计时也不标“约”", () => {
-    assert.equal(quotaReset(null, NOW, true), "窗口未开始");
-    const html = quotaHtml(mk({}, { used: 0, est: true, resets_at: null }), NOW);
-    assert.match(html, /窗口未开始/);
-    assert.doesNotMatch(html, /约|后重置/);
-    assert.match(html, /剩余 100%/);
+  test(file + "：est 且 resets_at 为 null：用量未知 → 无最新数据；旧数据 used=0 → 窗口未开始", () => {
+    assert.equal(quotaReset(null, NOW, true), "无最新数据");
+    assert.equal(quotaReset(null, NOW, true, null), "无最新数据");
+    assert.equal(quotaReset(null, NOW, true, 0), "窗口未开始");
+    assert.equal(quotaReset(null, NOW, true, 30), "无最新数据");
+    assert.equal(quotaReset(null, NOW, false, null), "");
+    const html = quotaHtml(mk({}, { used: null, est: true, resets_at: null }), NOW);
+    assert.match(html, /无最新数据/);
+    assert.doesNotMatch(html, /约|后重置|窗口未开始/);
+    assert.match(html, /剩余 —/);
+    assert.match(html, /class="qw na"/);
+    // 旧数据兼容：used 恰为 0 的 est 窗口仍显示“窗口未开始”
+    const old = quotaHtml(mk({}, { used: 0, est: true, resets_at: null }), NOW);
+    assert.match(old, /窗口未开始/);
+    assert.match(old, /剩余 100%/);
+  });
+
+  test(file + "：est 且 used 为 null 但有重置点 → 仍是“约 … 重置”", () => {
+    assert.match(quotaHtml(mk({}, { used: null, est: true, resets_at: NOW + 3 * HOUR }), NOW), /剩余 —<\/b> · 约 3 小时后重置/);
+  });
+
+  test(file + "：卡片排序 Claude | Codex | Antigravity，组内保持原顺序", () => {
+    const ids = (l) => quotaSort(l).map((q) => q.id);
+    const mkq = (...xs) => xs.map((id) => ({ id }));
+    assert.deepEqual(ids(mkq("agy", "codex", "app", "cli")), ["app", "cli", "codex", "agy"]);
+    assert.deepEqual(ids(mkq("codex", "ds", "agy", "qwen", "app")), ["ds", "qwen", "app", "codex", "agy"]);
+    // 多设备：按去掉 @设备 后缀的基础 id 分组
+    assert.deepEqual(ids(mkq("agy@B", "codex@A", "app@A", "codex@B", "cli@B", "agy@A")),
+      ["app@A", "cli@B", "codex@A", "codex@B", "agy@B", "agy@A"]);
+    assert.deepEqual(ids(mkq("codex@A", "app")), ["app", "codex@A"]);
+    // 不修改入参
+    const src = mkq("agy", "app"); quotaSort(src); assert.deepEqual(ids(src.slice()), ["app", "agy"]); assert.equal(src[0].id, "agy");
+    // 畸形输入不抛错：非数组原样返回，数组里的非法项归入第 1 组并保持相对顺序
+    for (const bad of [undefined, null, {}, "x", 5]) assert.doesNotThrow(() => quotaSort(bad));
+    assert.equal(quotaSort(null), null);
+    const weird = [{ id: "agy" }, null, 3, "x", {}, { id: 7 }, { id: "codex" }, { id: null }];
+    assert.doesNotThrow(() => quotaSort(weird));
+    assert.deepEqual(quotaSort(weird), [null, 3, "x", {}, { id: 7 }, { id: null }, { id: "codex" }, { id: "agy" }]);
+    assert.doesNotThrow(() => quotaHtml(quotaSort(weird), NOW));
+    // 排序后渲染顺序即卡片顺序
+    const html = quotaHtml(quotaSort([{ id: "agy", label: "AG" }, { id: "codex", label: "CX" }, { id: "app", label: "CL" }]), NOW);
+    assert.ok(html.indexOf("CL") < html.indexOf("CX") && html.indexOf("CX") < html.indexOf("AG"));
   });
 
   test(file + "：超过 48 小时显示本地的星期 + 时刻", () => {

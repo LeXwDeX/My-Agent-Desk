@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["DECK_CODEX_BIN"] = "/nonexistent/codex"  # 这里的用例只测 rollout 快照：不让它启动真实的 codex app-server
 import quota  # noqa: E402
 import server  # noqa: E402
 
@@ -34,7 +35,7 @@ class RollTest(unittest.TestCase):
         self.assertEqual(quota.roll_window(NOW - 1, None, NOW), (None, True))
         self.assertEqual(quota.roll_window(None, 604800, NOW), (None, False))
         w = quota.make_window("k", "l", 80, NOW - 1, 18000, NOW)
-        self.assertEqual((w["used"], w["resets_at"], w["est"]), (0.0, None, True))
+        self.assertEqual((w["used"], w["resets_at"], w["est"]), (None, None, True))
 
 
 class ClaudeTest(unittest.TestCase):
@@ -50,7 +51,7 @@ class ClaudeTest(unittest.TestCase):
             self.assertEqual(q["at"], NOW - 60000)
             self.assertEqual([(w["used"], w["est"]) for w in q["windows"][:1]], [(23.46, False)])
             w7 = q["windows"][1]
-            self.assertTrue(w7["est"] and w7["used"] == 0.0 and w7["resets_at"] > NOW)
+            self.assertTrue(w7["est"] and w7["used"] is None and w7["resets_at"] > NOW)
             (d / quota.CLAUDE_FILE).write_text("坏的")
             self.assertIsNone(quota.claude_quota(d, NOW))
             (d / quota.CLAUDE_FILE).write_text(json.dumps({"at": NOW, "rate_limits": {}}))
@@ -83,7 +84,7 @@ class CodexTest(unittest.TestCase):
             self.assertEqual([(w["label"], w["used"]) for w in q["windows"]], [("5 小时", 30.0), ("7 天", 40.0)])
             late = NOW + 400_000_000
             q2 = quota.codex_quota(d, late)
-            self.assertEqual((q2["windows"][0]["used"], q2["windows"][0]["resets_at"], q2["windows"][0]["est"]), (0.0, None, True))
+            self.assertEqual((q2["windows"][0]["used"], q2["windows"][0]["resets_at"], q2["windows"][0]["est"]), (None, None, True))
             self.assertGreater(q2["windows"][1]["resets_at"], late)
             self.assertIsNone(quota.codex_quota(d / "none", NOW))
 
@@ -144,7 +145,7 @@ class AgyTest(unittest.TestCase):
         self.assertNotIn("不读", json.dumps(q, ensure_ascii=False))  # 账号信息不进输出
         q2 = quota.agy_parse(STATUS, quota.parse_iso_ms("2027-01-16T00:00:00Z"))
         w = q2["windows"][0]
-        self.assertEqual((w["used"], w["resets_at"], w["est"]), (0.0, None, True))
+        self.assertEqual((w["used"], w["resets_at"], w["est"]), (None, None, True))
         self.assertIsNone(quota.agy_parse({"userStatus": {}}, now))
         self.assertIsNone(quota.agy_parse([], now))
 
