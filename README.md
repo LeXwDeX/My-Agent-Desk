@@ -243,13 +243,15 @@ docker compose -f docker-compose.local.yml up -d --build
 
 ### Antigravity 档位
 
-档位带 `"kind": "antigravity"` 时不按 Claude 的目录结构扫描，改读 Antigravity 的数据目录（`dir`，默认 `~/.gemini/antigravity`），全程 SQLite 只读（`mode=ro`），local 模式（`server.py`）与推送采集器 `deck-push` 口径一致（`deck-push` 用 `rusqlite` 内嵌 SQLite，构建需要 C 编译器，`rust:alpine` 镜像已带）：
+档位带 `"kind": "antigravity"` 时不按 Claude 的目录结构扫描，改读 Antigravity 的数据目录（`dir`，默认 `~/.gemini/antigravity`），全程只读打开 SQLite，local 模式（`server.py`）与推送采集器 `deck-push` 口径一致（`deck-push` 用 `rusqlite` 内嵌 SQLite，构建需要 C 编译器，`rust:alpine` 镜像已带）：
 
 - `conversation_summaries.db`：会话标题、工作区（项目名取最后一段目录）、最后修改时间、运行状态、父会话（有父会话的当子 agent 挂到父会话下）；创建时间取 `raw_summary` 里的创建时间字段。
 - `annotations/<id>.pbtxt`：含 `archived:true` 的会话不显示。
 - `conversations/<id>.db`：`gen_metadata` 里最近一次调用用的模型名；`steps` 里最近一次工具调用的工具名，以及最近一条 `toolSummary` 作为“最后动作”。会话库在 90 秒内有写入视为正在工作。
 
-Antigravity 没有进程登记，没在运行的会话一律算“已完成”。数据格式是私有的、无文档，字段解析失败时对应信息留空，不影响其它档位。`deck-push` 开启 `--redact` 时，Antigravity 的标题只用项目名，不上报子 agent 任务描述和最后动作。Linux 容器版推送的 compose 里 `DECK_SOURCES` 是显式列表，要采 Antigravity 需自行加一项 `{"id":"agy","label":"Antigravity","dir":"/data/agy","kind":"antigravity"}`，并只读挂载 `conversation_summaries.db`（含 `-wal`/`-shm`）、`conversations/` 与 `annotations/`，不要挂整个目录（`daemon/` 里有本地接口的令牌）。
+Antigravity 没有进程登记，没在运行的会话一律算“已完成”。数据格式是私有的、无文档，字段解析失败时对应信息留空，不影响其它档位。`deck-push` 开启 `--redact` 时，Antigravity 的标题只用项目名，不上报子 agent 任务描述和最后动作。Linux 容器版推送暂不支持 Antigravity：compose 里 `DECK_SOURCES` 是显式列表，且 WAL 库的 `-wal`/`-shm` 单文件只读挂载在容器里行为不可靠（文件不存在时 Docker 会在宿主机建同名目录、重建后读到旧 inode），也不要挂整个目录（`daemon/` 里有本地接口的令牌）。Windows 同样尚未验证。
+
+采集是只读打开，不写任何内容，但 SQLite 打开 WAL 库时可能在 Antigravity 目录里留下空的 `-wal`/`-shm` 文件，采集器已把空 `-wal` 排除在“有活动”的判断之外。已知局限：没有进程登记，Antigravity 异常退出后残留的运行中标记会让会话一直显示为工作中；只读取最近修改的 300 条会话。
 
 ### 主会话
 
