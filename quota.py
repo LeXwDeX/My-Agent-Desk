@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,14 @@ AGY_MAX_BYTES = 2 * 1024 * 1024
 CODEX_TAIL = 256 * 1024
 CODEX_FILES = 6         # sessions 与 archived_sessions 各看最近这么多个 rollout 文件
 MAX_WINDOWS = 8
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # 不跟随重定向：令牌头只发给 127.0.0.1 上的这一个端口
+        return None
+
+
+# 不走代理（http_proxy 环境变量 / 系统代理会把带令牌的请求转给代理）、不跟随重定向
+_AGY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 _AGY_CACHE: dict[str, tuple[float, dict | None]] = {}
 _CODEX_CACHE: dict[str, tuple[tuple, dict | None]] = {}
@@ -124,7 +133,8 @@ def _codex_windows(rl: dict, now_ms: int) -> list[dict]:
         minutes = _num(w.get("window_minutes"))
         label = default_label
         if minutes:
-            label = f"{int(minutes // 60)} 小时" if minutes < 2880 else f"{int(round(minutes / 1440))} 天"
+            label = (f"{int(minutes)} 分钟" if minutes < 60 else
+                     f"{int(minutes // 60)} 小时" if minutes < 2880 else f"{int(round(minutes / 1440))} 天")
         sec = _num(w.get("resets_at"))
         wins.append(make_window(key, label, w.get("used_percent"), int(sec * 1000) if sec else None,
                                 minutes * 60 if minutes else None, now_ms))
@@ -285,7 +295,9 @@ def agy_parse(status: dict, now_ms: int) -> dict | None:
         return None
     tier = us.get("userTier") if isinstance(us.get("userTier"), dict) else {}
     plan_info = (us.get("planStatus") or {}).get("planInfo") if isinstance(us.get("planStatus"), dict) else None
-    plan = tier.get("name") or (plan_info.get("planName") if isinstance(plan_info, dict) else None)
+    name = tier.get("name")
+    pname = plan_info.get("planName") if isinstance(plan_info, dict) else None
+    plan = name if isinstance(name, str) and name else (pname if isinstance(pname, str) and pname else None)
     models = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs") if isinstance(us.get("cascadeModelConfigData"), dict) else None
     groups: dict[tuple, list[str]] = {}
     for m in models if isinstance(models, list) else []:
@@ -326,11 +338,11 @@ def agy_quota(root: Path, now_ms: int) -> dict | None:
             headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1", "X-Codeium-Csrf-Token": tok},
         )
         try:
-            with urllib.request.urlopen(req, timeout=AGY_TIMEOUT) as r:
-                body = r.read(AGY_MAX_BYTES + 1)
-            if len(body) <= AGY_MAX_BYTES:
+            with _AGY_OPENER.open(req, timeout=AGY_TIMEOUT) as r:
+                status, body = r.status, r.read(AGY_MAX_BYTES + 1)
+            if status == 200 and len(body) <= AGY_MAX_BYTES:  # 与 Rust 一致：只认 200
                 result = agy_parse(json.loads(body), now_ms)
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):  # HTTPException 不是 OSError：漏掉会跳过下面的失败缓存
             result = None  # 不打印异常详情，避免把请求头带进日志
     _AGY_CACHE[key] = (time.time() + (AGY_TTL if result else AGY_FAIL_TTL), result)
     return result

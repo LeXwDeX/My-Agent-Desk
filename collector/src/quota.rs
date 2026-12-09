@@ -166,6 +166,7 @@ fn codex_windows(rl: &Value, now_ms: i64) -> Vec<Window> {
         let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue };
         let minutes = num(w.get("window_minutes")).filter(|m| *m != 0.0);
         let label = match minutes {
+            Some(m) if m < 60.0 => format!("{} 分钟", m.trunc() as i64),
             Some(m) if m < 2880.0 => format!("{} 小时", (m / 60.0).floor() as i64),
             Some(m) => format!("{} 天", (m / 1440.0).round_ties_even() as i64),
             None => default_label.to_owned(),
@@ -403,7 +404,8 @@ fn agy_parse(status: &Value, now_ms: i64) -> Option<Body2> {
 
 fn agy_fetch(root: &Path, now_ms: i64) -> Option<Body2> {
     let (port, tok) = agy_endpoint(root)?;
-    let agent = ureq::AgentBuilder::new().timeout(AGY_TIMEOUT).build();
+    // 不跟随重定向：令牌头只发给 127.0.0.1 上的这一个端口
+    let agent = ureq::AgentBuilder::new().timeout(AGY_TIMEOUT).redirects(0).build();
     let resp = agent
         .post(&format!("http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus"))
         .set("Content-Type", "application/json")
@@ -411,6 +413,9 @@ fn agy_fetch(root: &Path, now_ms: i64) -> Option<Body2> {
         .set("X-Codeium-Csrf-Token", &tok)
         .send_string(&json!({"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "en"}}).to_string())
         .ok()?; // 不打印错误详情，避免把请求头带进日志
+    if resp.status() != 200 {
+        return None;
+    }
     let mut body = Vec::new();
     resp.into_reader().take(AGY_MAX_BYTES + 1).read_to_end(&mut body).ok()?;
     if body.len() as u64 > AGY_MAX_BYTES {

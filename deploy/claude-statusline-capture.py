@@ -68,15 +68,16 @@ def run(argv: list[str]) -> int:
     chain = None
     if len(argv) >= 2 and argv[0] == "--chain":
         chain = argv[1]
-    raw = sys.stdin.read()
+    raw = sys.stdin.buffer.read()  # 按字节读写：原命令的 stdin / stdout 原样转交，不因编码问题让状态栏整个出错
     try:
-        capture(raw, config_dir())
+        capture(raw.decode("utf-8", "replace"), config_dir())
     except OSError:
         pass  # 写不了不能影响 Claude Code 的状态栏
     if chain:
         try:
-            r = subprocess.run(chain, shell=True, input=raw, capture_output=True, text=True, timeout=5)
-            sys.stdout.write(r.stdout)
+            r = subprocess.run(chain, shell=True, input=raw, capture_output=True, timeout=5)
+            sys.stdout.buffer.write(r.stdout)
+            sys.stdout.flush()
         except (OSError, subprocess.SubprocessError):
             pass
     return 0
