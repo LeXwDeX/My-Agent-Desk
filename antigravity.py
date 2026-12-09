@@ -39,6 +39,8 @@ def _varint(b: bytes, i: int) -> tuple[int, int]:
         sh += 7
         if x < 0x80:
             return r, i
+        if sh > 63:  # 同 Rust 端：超过 64 位的 varint 视为坏数据
+            raise IndexError
 
 
 def created_ms(raw) -> int | None:
@@ -55,12 +57,14 @@ def created_ms(raw) -> int | None:
             elif wire == 2:
                 n, i = _varint(b, i)
                 if field == 7:
+                    if i + n > len(b):  # 同 Rust 端：长度越界的子消息不解析
+                        return None
                     j = 0
                     while j < n:
                         k2, j = _varint(b[i:i + n], j)
                         if k2 >> 3 == 1 and k2 & 7 == 0:
                             sec, _ = _varint(b[i:i + n], j)
-                            return sec * 1000 if 1_000_000_000 < sec < 4_000_000_000 else None
+                            return sec * 1000 if 1_000_000_000 <= sec < 4_000_000_000 else None
                         if k2 & 7 == 0:
                             _, j = _varint(b[i:i + n], j)
                         else:
@@ -108,7 +112,31 @@ def project_of(workspace_uris, fallback: str = "antigravity") -> str:
 
 
 def _ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+    # as_uri() 会转义路径里的 ?、#、% 等字符，避免被 SQLite 当成 URI 参数
+    return sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=1.0)
+
+
+def _db_stat(path: Path) -> os.stat_result | None:
+    """会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    try:
+        w = path.with_name(path.name + "-wal").stat()
+        if w.st_mtime_ns > st.st_mtime_ns:
+            return w
+    except OSError:
+        pass
+    return st
+
+
+def _is_running_status(status) -> bool:
+    """status 形如 CASCADE_RUN_STATUS_RUNNING；按 `_` 分词匹配，避免 INACTIVE 这类值被子串误判为运行中。"""
+    if not isinstance(status, str):
+        return False
+    toks = status.upper().split("_")
+    return any(t in ("RUNNING", "ACTIVE") or t.startswith("EXECUT") for t in toks)
 
 
 def archived_ids(root: Path) -> set[str]:
@@ -130,9 +158,8 @@ def archived_ids(root: Path) -> set[str]:
 def conversation_detail(path: Path) -> dict:
     """单会话库里的模型名、最后一次工具名与操作摘要。库不存在或读不了返回空字段。"""
     empty = {"model": None, "tool": None, "reply": None}
-    try:
-        st = path.stat()
-    except OSError:
+    st = _db_stat(path)
+    if st is None:
         return empty
     sig = (st.st_mtime_ns, st.st_size)
     hit = _CACHE.get(str(path))
@@ -166,8 +193,11 @@ def conversation_detail(path: Path) -> dict:
                     break
         finally:
             con.close()
-    except sqlite3.Error:
-        pass
+    except (sqlite3.Error, TypeError):
+        # 可能只是暂时被锁或正在 checkpoint：不缓存，下一轮再读。
+        # 同 Rust 端：读库出错（含列不是 BLOB 时的 TypeError）整条细节作废，不返回半截结果
+        _CACHE.pop(str(path), None)
+        return dict(empty)
     _CACHE[str(path)] = (sig, out)
     return out
 
@@ -193,38 +223,57 @@ def collect(root: Path, horizon: float, now: float | None = None) -> list[dict]:
     except sqlite3.Error:
         return []
 
+    def _str(v) -> str:
+        # 同 Rust 端 text()：非文本列转成字符串（BLOB 按 UTF-8 容错解码），NULL 为空串
+        if v is None:
+            return ""
+        if isinstance(v, (bytes, bytearray)):
+            return bytes(v).decode("utf-8", "replace")
+        return v if isinstance(v, str) else str(v)
+
     archived = archived_ids(root)
+    conv_dir = root / "conversations"
+    seen: set[str] = set()
     items: dict[str, dict] = {}
     for cid, title, steps, mod, ws, status, parent, agent_name, busy, killed, raw in rows:
-        if cid in archived:
+        cid = _str(cid)
+        if not cid or cid in archived:
             continue
-        last = parse_ts(mod)
+        last = parse_ts(_str(mod))
         if last is None:
             continue
-        cdb = root / "conversations" / f"{cid}.db"
-        try:
-            st = cdb.stat()
-            fresh = now - st.st_mtime < LIVE_SECS
-            last = max(last, int(st.st_mtime * 1000))
-        except OSError:
-            fresh = False
-        running = bool(busy) or fresh or any(k in (status or "") for k in ("RUNNING", "ACTIVE", "EXECUT"))
+        cdb = conv_dir / f"{cid}.db"
+        st = _db_stat(cdb)
+        fresh = st is not None and now - st.st_mtime < LIVE_SECS
+        if st is not None:
+            last = max(last, st.st_mtime_ns // 1_000_000)
+        running = bool(busy) or fresh or _is_running_status(_str(status))
         if last / 1000 < horizon and not running:
             continue
+        seen.add(str(cdb))
         d = conversation_detail(cdb)
         items[cid] = {
-            "id": cid, "title": (title or "").strip(), "steps": steps or 0, "last": last,
+            "id": cid, "title": _str(title).strip(), "steps": steps or 0, "last": last,
             "start": min(created_ms(raw) or last, last),
-            "project": project_of(ws), "parent": parent or "", "agent_name": agent_name or "",
+            "project": project_of(_str(ws)), "parent": _str(parent), "agent_name": _str(agent_name),
             "status": "stopped" if killed else ("working" if running else "idle"), **d,
         }
+    # 本目录下本轮没用到的会话库缓存清掉，避免常驻进程里无限增长
+    prefix = str(conv_dir) + os.sep
+    for k in [k for k in _CACHE if k.startswith(prefix) and k not in seen]:
+        del _CACHE[k]
 
     leads: dict[str, dict] = {}
     for it in items.values():
         if not it["parent"] or it["parent"] not in items:
             leads[it["id"]] = {**it, "agents": []}
     for it in items.values():
-        p = leads.get(it["parent"]) if it["parent"] else None
-        if p is not None:
-            p["agents"].append(it)
+        if it["id"] in leads:
+            continue
+        # 子 agent 再派的子 agent：沿父链找到最上层的主会话挂上去（父链成环则丢弃）
+        p, hops = it, 0
+        while p["id"] not in leads and p["parent"] in items and hops < len(items):
+            p, hops = items[p["parent"]], hops + 1
+        if p["id"] in leads:
+            leads[p["id"]]["agents"].append(it)
     return list(leads.values())

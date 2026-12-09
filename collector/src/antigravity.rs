@@ -75,7 +75,15 @@ pub fn parse_ts(s: &str) -> Option<i64> {
         return None;
     }
     let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+    // 同 Python datetime.fromisoformat：日期必须真实存在（没有 2 月 31 日），秒不允许 60
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays = match mo {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&mo) || !(1..=mdays).contains(&d) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
     let mut i = 19;
@@ -304,9 +312,25 @@ fn detail_inner(p: &Path) -> rusqlite::Result<Detail> {
     Ok(out)
 }
 
-/// 读不了就返回空细节（缓存里也记空，等库文件变化再重读）
+/// 读不了返回 Err：FileCache 不缓存失败结果（可能只是暂时被锁或正在 checkpoint），下一轮再读；调用方退回空细节
 pub fn detail(p: &Path, _size: u64, _prev: Option<(u64, &Detail)>) -> io::Result<Detail> {
-    Ok(detail_inner(p).unwrap_or_default())
+    detail_inner(p).map_err(io::Error::other)
+}
+
+/// 会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None
+fn db_meta(p: &Path) -> Option<fs::Metadata> {
+    let m = fs::metadata(p).ok()?;
+    let mut w = p.as_os_str().to_owned();
+    w.push("-wal");
+    match fs::metadata(&w) {
+        Ok(wm) if (wm.mtime(), wm.mtime_nsec()) > (m.mtime(), m.mtime_nsec()) => Some(wm),
+        _ => Some(m),
+    }
+}
+
+/// status 形如 CASCADE_RUN_STATUS_RUNNING；按 `_` 分词匹配，避免 INACTIVE 这类值被子串误判为运行中
+fn running_status(s: &str) -> bool {
+    s.to_ascii_uppercase().split('_').any(|t| t == "RUNNING" || t == "ACTIVE" || t.starts_with("EXECUT"))
 }
 
 pub fn archived_ids(root: &Path) -> HashSet<String> {
@@ -383,18 +407,17 @@ pub fn collect(root: &Path, horizon: f64, now: f64, cache: &mut FileCache<Detail
     let mut items: Vec<Conv> = Vec::new();
     for [cid, title, modt, ws, status, parent, agent, busy, killed, raw, _steps] in rows {
         let cid = text(cid);
-        if archived.contains(&cid) {
+        if cid.is_empty() || archived.contains(&cid) {
             continue;
         }
         let Some(mut last) = parse_ts(&text(modt)) else { continue };
         let cdb = root.join("conversations").join(format!("{cid}.db"));
-        let meta = fs::metadata(&cdb).ok();
+        let meta = db_meta(&cdb);
         let fresh = meta.as_ref().is_some_and(|m| now - (m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9) < LIVE_SECS);
         if let Some(m) = &meta {
             last = last.max(m.mtime() * 1000 + m.mtime_nsec() / 1_000_000);
         }
-        let status_s = text(status);
-        let running = truthy(&busy) || fresh || ["RUNNING", "ACTIVE", "EXECUT"].iter().any(|k| status_s.contains(k));
+        let running = truthy(&busy) || fresh || running_status(&text(status));
         if (last as f64) / 1000.0 < horizon && !running {
             continue;
         }
@@ -428,8 +451,19 @@ pub fn collect(root: &Path, horizon: f64, now: f64, cache: &mut FileCache<Detail
     let ids: HashMap<&str, usize> = items.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
     let is_lead = |c: &Conv| c.parent.is_empty() || !ids.contains_key(c.parent.as_str());
     let mut groups: Vec<Group> = items.iter().filter(|c| is_lead(c)).map(|c| Group { lead: c.clone(), agents: Vec::new() }).collect();
-    for c in items.iter().filter(|c| !c.parent.is_empty() && ids.contains_key(c.parent.as_str())) {
-        if let Some(g) = groups.iter_mut().find(|g| g.lead.id == c.parent) {
+    for c in items.iter().filter(|c| !is_lead(c)) {
+        // 子 agent 再派的子 agent：沿父链找到最上层的主会话挂上去（父链成环则丢弃）
+        let mut p = c;
+        for _ in 0..items.len() {
+            if is_lead(p) {
+                break;
+            }
+            p = &items[ids[p.parent.as_str()]];
+        }
+        if !is_lead(p) {
+            continue;
+        }
+        if let Some(g) = groups.iter_mut().find(|g| g.lead.id == p.id) {
             g.agents.push(c.clone());
         }
     }
@@ -545,6 +579,8 @@ mod tests {
         assert_eq!(parse_ts("2026-12-09 11:03:05+08:00"), Some(1796785385000));
         assert_eq!(parse_ts("昨天"), None);
         assert_eq!(parse_ts("2026-13-09 03:03:05Z"), None);
+        assert_eq!(parse_ts("2026-02-31 03:03:05Z"), None);
+        assert_eq!(parse_ts("2028-02-29 00:00:00Z"), Some(1835395200000));
         assert_eq!(parse_ts("2026-12-09 03:03:05 junk"), None);
     }
 
@@ -631,6 +667,48 @@ mod tests {
         let p = g.iter().find(|g| g.lead.id == "p").unwrap();
         assert_eq!(p.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["s"]);
         assert_eq!(p.agents[0].agent_name, "coder");
+    }
+
+    #[test]
+    fn nested_subagents_attach_to_root() {
+        let fx = Fx::new("nested");
+        fx.add("p", "主", 60.0, "", "", 0, 0);
+        fx.add("s", "子", 50.0, "p", "coder", 0, 0);
+        fx.add("g", "孙", 40.0, "s", "tester", 0, 0);
+        let g = fx.run(12.0);
+        assert_eq!(g.len(), 1);
+        let mut got: Vec<&str> = g[0].agents.iter().map(|a| a.id.as_str()).collect();
+        got.sort();
+        assert_eq!(got, vec!["g", "s"]);
+    }
+
+    #[test]
+    fn fresh_wal_means_working() {
+        let fx = Fx::new("wal");
+        fx.add("c1", "写在 WAL 里", 3600.0, "", "", 0, 0);
+        fx.conv_db("c1", true);
+        fs::write(fx.0.join("conversations/c1.db-wal"), b"").unwrap();
+        assert_eq!(fx.run(12.0)[0].lead.status, "working");
+    }
+
+    #[test]
+    fn text_typed_detail_column_gives_empty_detail() {
+        let fx = Fx::new("textcol");
+        fx.add("c1", "细节列类型不对", 60.0, "", "", 0, 0);
+        fx.conv_db("c1", false);
+        let c = Connection::open(fx.0.join("conversations/c1.db")).unwrap();
+        c.execute("INSERT INTO gen_metadata VALUES (3, 'gemini-9-text', 100)", []).unwrap();
+        drop(c);
+        let d = &fx.run(12.0)[0].lead.detail;
+        assert_eq!((&d.model, &d.tool, &d.reply), (&None, &None, &None));
+    }
+
+    #[test]
+    fn status_tokens() {
+        assert!(running_status("CASCADE_RUN_STATUS_RUNNING"));
+        assert!(running_status("CASCADE_RUN_STATUS_EXECUTING"));
+        assert!(!running_status("CASCADE_RUN_STATUS_INACTIVE"));
+        assert!(!running_status("CASCADE_RUN_STATUS_IDLE"));
     }
 
     #[test]

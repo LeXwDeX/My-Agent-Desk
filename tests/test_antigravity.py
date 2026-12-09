@@ -101,6 +101,7 @@ class Pure(unittest.TestCase):
         self.assertIsNone(antigravity.created_ms(b"\x10\x05"))
         self.assertIsNone(antigravity.created_ms(b"\xff"))
         self.assertIsNone(antigravity.created_ms(None))
+        self.assertIsNone(antigravity.created_ms(b"\x3a\x10\x08" + varint(1_796_000_000)))  # 子消息长度越界（同 Rust）
 
 
 class Collect(unittest.TestCase):
@@ -151,6 +152,37 @@ class Collect(unittest.TestCase):
         leads = {l["id"]: l for l in self.run_collect()}
         self.assertEqual(set(leads), {"p", "orphan"})  # 父会话不在范围内（归档/过旧）的子会话，自己当主会话显示，不丢活
         self.assertEqual([a["id"] for a in leads["p"]["agents"]], ["s"])
+
+    def test_nested_subagents_attach_to_root(self):
+        self.fx.add("p", "主", ago=60)
+        self.fx.add("s", "子", ago=50, parent="p", agent="coder")
+        self.fx.add("g", "孙", ago=40, parent="s", agent="tester")
+        (lead,) = self.run_collect()
+        self.assertEqual(sorted(a["id"] for a in lead["agents"]), ["g", "s"])
+
+    def test_fresh_wal_means_working(self):
+        self.fx.add("c1", "写在 WAL 里", ago=3600, conv_db={"old": True})
+        (self.fx.root / "conversations" / "c1.db-wal").write_bytes(b"")  # 主库没变，-wal 刚写过
+        (lead,) = self.run_collect()
+        self.assertEqual(lead["status"], "working")
+
+    def test_inactive_status_is_not_running(self):
+        self.fx.add("c1", "停着", ago=40 * 3600, status="CASCADE_RUN_STATUS_INACTIVE")
+        self.assertEqual(self.run_collect(), [])
+
+    def test_non_text_columns_do_not_break(self):
+        self.fx.add("c1", b"bytes-title", ago=60, status=3)
+        (lead,) = self.run_collect()
+        self.assertEqual((lead["title"], lead["status"]), ("bytes-title", "idle"))  # 同 Rust text()：BLOB 按 UTF-8 解码
+
+    def test_text_typed_detail_column_gives_empty_detail(self):
+        self.fx.add("c1", "细节列类型不对", ago=60, conv_db={})
+        c = sqlite3.connect(self.fx.root / "conversations" / "c1.db")
+        c.execute("INSERT INTO gen_metadata VALUES (3, 'gemini-9-text', 100)")  # TEXT 而不是 BLOB
+        c.commit()
+        c.close()
+        (lead,) = self.run_collect()
+        self.assertEqual((lead["model"], lead["tool"], lead["reply"]), (None, None, None))  # 同 Rust：整条细节作废
 
     def test_broken_conversation_db_does_not_break(self):
         self.fx.add("c1", "库坏了", ago=60)
