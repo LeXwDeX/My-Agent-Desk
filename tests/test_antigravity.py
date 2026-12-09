@@ -128,6 +128,15 @@ class Collect(unittest.TestCase):
         self.assertEqual(lead["reply"], "Deploy the thing")  # 最近一条带摘要的
         self.assertAlmostEqual(lead["start"] / 1000, NOW - 7800, delta=2)
 
+    def test_archive_flag_ignores_quoted_title(self):
+        self.fx.add("quoted", "标题里带字样", ago=60)
+        self.fx.add("real", "真归档", ago=60)
+        ann = self.fx.root / "annotations"
+        (ann / "quoted.pbtxt").write_text('title:"Fix archived:true detection \\" archived:true"  archived:false')
+        (ann / "real.pbtxt").write_text("title:'it\\'s fine'  archived:true")
+        self.assertEqual(antigravity.archived_ids(self.fx.root), {"real"})
+        self.assertEqual([l["id"] for l in self.run_collect()], ["quoted"])
+
     def test_archived_and_old_filtered(self):
         self.fx.add("old", "旧的", ago=40 * 3600)
         self.fx.add("arch", "归档的", ago=60, archived=True)

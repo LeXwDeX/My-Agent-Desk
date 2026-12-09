@@ -139,6 +139,25 @@ def _is_running_status(status) -> bool:
     return any(t in ("RUNNING", "ACTIVE") or t.startswith("EXECUT") for t in toks)
 
 
+def _outside_quotes(text: str) -> str:
+    """去掉 pbtxt 里被引号括起来的字符串内容（标题等），避免标题里的 `archived:true` 字样被当成字段。"""
+    out, quote, esc = [], "", False
+    for ch in text:
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def archived_ids(root: Path) -> set[str]:
     out = set()
     d = root / "annotations"
@@ -148,7 +167,7 @@ def archived_ids(root: Path) -> set[str]:
         return out
     for f in files:
         try:
-            if re.search(r"\barchived:\s*true\b", f.read_text(errors="replace")[:4096]):
+            if re.search(r"\barchived:\s*true\b", _outside_quotes(f.read_text(errors="replace")[:4096])):
                 out.add(f.stem)
         except OSError:
             continue

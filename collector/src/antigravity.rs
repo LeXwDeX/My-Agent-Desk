@@ -333,6 +333,30 @@ fn running_status(s: &str) -> bool {
     s.to_ascii_uppercase().split('_').any(|t| t == "RUNNING" || t == "ACTIVE" || t.starts_with("EXECUT"))
 }
 
+/// 去掉 pbtxt 里被引号括起来的字符串内容（标题等），避免标题里的 `archived:true` 字样被当成字段
+fn outside_quotes(text: &str) -> String {
+    let (mut out, mut quote, mut esc) = (String::with_capacity(text.len()), None::<char>, false);
+    for ch in text.chars() {
+        match quote {
+            Some(q) => {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                out.push(' ');
+            }
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn archived_ids(root: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(rd) = fs::read_dir(root.join("annotations")) else { return out };
@@ -342,7 +366,7 @@ pub fn archived_ids(root: &Path) -> HashSet<String> {
             continue;
         }
         let Ok(raw) = fs::read(&p) else { continue };
-        let head = String::from_utf8_lossy(&raw[..raw.len().min(4096)]).into_owned();
+        let head = outside_quotes(&String::from_utf8_lossy(&raw[..raw.len().min(4096)]));
         // 同 Python re.search(r"\barchived:\s*true\b")
         let hit = head.match_indices("archived:").any(|(i, _)| {
             let before = head[..i].chars().next_back();
@@ -644,6 +668,20 @@ mod tests {
         let mut got: Vec<(String, &str)> = fx.run(12.0).into_iter().map(|g| (g.lead.id, g.lead.status)).collect();
         got.sort();
         assert_eq!(got, vec![("busy".into(), "working"), ("dead".into(), "stopped"), ("notarch".into(), "idle")]);
+    }
+
+    #[test]
+    fn archive_flag_ignores_quoted_title() {
+        let fx = Fx::new("quoted");
+        fx.add("quoted", "标题里带字样", 60.0, "", "", 0, 0);
+        fx.add("real", "真归档", 60.0, "", "", 0, 0);
+        fs::write(fx.0.join("annotations/quoted.pbtxt"), r#"title:"Fix archived:true detection \" archived:true"  archived:false"#).unwrap();
+        fs::write(fx.0.join("annotations/real.pbtxt"), r"title:'it\'s fine'  archived:true").unwrap();
+        let mut got: Vec<String> = archived_ids(&fx.0).into_iter().collect();
+        got.sort();
+        assert_eq!(got, vec!["real"]);
+        let ids: Vec<String> = fx.run(12.0).into_iter().map(|g| g.lead.id).collect();
+        assert_eq!(ids, vec!["quoted"]);
     }
 
     #[test]
