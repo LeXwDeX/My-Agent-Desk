@@ -95,6 +95,7 @@ class Pure(unittest.TestCase):
         self.assertEqual(antigravity.project_of('["file:///a/b/my%20proj"]'), "my proj")
         self.assertEqual(antigravity.project_of("[]"), "antigravity")
         self.assertEqual(antigravity.project_of("坏的"), "antigravity")
+        self.assertEqual(antigravity.project_of('["proj"]'), "proj")  # 同 Rust：不带 :// 的整串当路径
         self.assertEqual(antigravity.project_of('"file:///a/b"'), "antigravity")  # 不是数组：同 Rust，不逐字符当 URI
         self.assertEqual(antigravity.project_of('["vscode-remote://ssh-remote+[fe80::1]/home/p?x#y"]'), "p")  # urlparse 抛错也不炸
 
@@ -208,6 +209,7 @@ class Collect(unittest.TestCase):
         (self.fx.root / "conversations" / "c1.db").write_bytes(b"not sqlite")
         (lead,) = self.run_collect()
         self.assertIsNone(lead["model"])
+        self.assertIn(str(self.fx.root / "conversations" / "c1.db"), antigravity._CACHE)  # 坏库不是暂时性错误：按签名缓存，不每轮重开
 
 
 class ScanIntegration(unittest.TestCase):

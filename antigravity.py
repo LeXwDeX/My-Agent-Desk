@@ -28,6 +28,8 @@ _SUMMARY_RE = re.compile(rb'"toolSummary":"((?:[^"\\]|\\.)*)"', re.S)  # re.S：
 
 # 每个会话库的解析结果按 (mtime, size) 缓存：库只追加写，没变就不重读
 _CACHE: dict[str, tuple[tuple, dict]] = {}
+_TRANSIENT_CODES = (5, 6, 14)  # SQLITE_BUSY / SQLITE_LOCKED / SQLITE_CANTOPEN：可能只是暂时的，不缓存失败结果
+_SUMMARY_ERR: dict[str, str] = {}  # 摘要库上一次的读取错误（按库路径），只用于去重日志
 
 
 def _varint(b: bytes, i: int) -> tuple[int, int]:
@@ -222,10 +224,14 @@ def conversation_detail(path: Path) -> dict:
                     break
         finally:
             con.close()
-    except (sqlite3.Error, TypeError):
-        # 可能只是暂时被锁或正在 checkpoint：不缓存，下一轮再读。
-        # 同 Rust 端：读库出错（含列不是 BLOB 时的 TypeError）整条细节作废，不返回半截结果
+    except (sqlite3.Error, TypeError) as e:
+        # 同 Rust 端：读库出错（含列不是 BLOB 时的 TypeError）整条细节作废，不返回半截结果。
+        # 暂时被锁 / 打不开（可能正在 checkpoint）：不缓存，下一轮再读；
+        # 其它错误（表或列不存在、不是 SQLite、列类型不对）在库没变之前每轮都一样：按当前签名缓存空结果，免得每轮重开
         _CACHE.pop(str(path), None)
+        code = getattr(e, "sqlite_errorcode", None)
+        if isinstance(e, TypeError) or (code is not None and code & 0xFF not in _TRANSIENT_CODES):
+            _CACHE[str(path)] = (sig, dict(empty))
         return dict(empty)
     _CACHE[str(path)] = (sig, out)
     return out
@@ -249,7 +255,12 @@ def collect(root: Path, horizon: float, now: float | None = None) -> list[dict]:
             ).fetchall()
         finally:
             con.close()
-    except sqlite3.Error:
+        _SUMMARY_ERR.pop(str(db), None)
+    except sqlite3.Error as e:
+        # 退回空列表，但要留一条日志：私有格式改版（表 / 列改名）时不至于整个档位悄无声息地变空
+        if _SUMMARY_ERR.get(str(db)) != repr(e):
+            _SUMMARY_ERR[str(db)] = repr(e)
+            print(f"Antigravity 会话摘要库读取失败（{db}）：{e!r}", flush=True)
         return []
 
     def _str(v) -> str:
