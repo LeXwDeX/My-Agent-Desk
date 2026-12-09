@@ -852,6 +852,11 @@ impl Scanner {
         Scanner { conf, names, lead_names, sess_cache: FileCache::new(), sub_cache: FileCache::new(), app_cache: FileCache::new(), agy_cache: FileCache::new(), quota_state: crate::quota::QuotaState::new() }
     }
 
+    /// 单次模式：订阅用量里的 Codex 实时查询等一次刷新完成再返回（常驻模式只读缓存）
+    pub fn wait_live_quotas(&mut self) {
+        self.quota_state.wait_live();
+    }
+
     /// 在 Claude App 里已归档的 CLI 会话 id。同一 id 也出现在未归档的 App 会话里时不算归档。
     fn archived_ids(&mut self) -> HashSet<String> {
         let mut out = HashSet::new();

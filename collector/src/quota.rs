@@ -1,7 +1,9 @@
 //! 订阅用量采集：与仓库根目录的 quota.py 同口径（字段、顺延规则、缓存策略都对齐）。
 //!
 //! - Claude：statusline 脚本（deploy/claude-statusline-capture.py）写在 `<配置目录>/agent-deck-rate-limits.json` 的 rate_limits。
-//! - Codex：`~/.codex` 里最近 rollout（`.jsonl` 或完工后的 `.jsonl.zst`）最后一条 token_count 事件的 rate_limits。
+//! - Codex：优先让本机 `codex app-server` 查询账号的限额（实时；只用 Codex 自己的登录态，这里不读取也不保存任何令牌，只取限额数字）；
+//!   找不到 codex、查询失败或结果超过 5 分钟时，回退到 `~/.codex` 里最近 rollout（`.jsonl` 或完工后的 `.jsonl.zst`）
+//!   最后一条 token_count 事件的 rate_limits。实时查询在后台线程里刷新，采集函数只读缓存（`--once` 例外：等一次刷新完成）。
 //! - Antigravity：调本机 language server 的 GetUserStatus（只连 127.0.0.1，令牌取自 daemon/hub_*.json，仅在进程内使用，
 //!   不打印、不落盘、不上报；返回的账号信息一律不读，只取套餐名与各模型组的额度）。
 //!
@@ -9,10 +11,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -25,6 +30,13 @@ const AGY_TTL: Duration = Duration::from_secs(30);
 const AGY_FAIL_TTL: Duration = Duration::from_secs(15);
 const AGY_TIMEOUT: Duration = Duration::from_secs(2);
 const AGY_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const CODEX_LIVE_TTL: Duration = Duration::from_secs(60); // 实时查询成功后多久再刷新
+const CODEX_LIVE_STALE: Duration = Duration::from_secs(300); // 实时结果超过这么久就不用了（回退 rollout 快照）
+const CODEX_LIVE_FAIL_TTL: Duration = Duration::from_secs(120); // 失败后多久再试
+const CODEX_LIVE_TIMEOUT: Duration = Duration::from_secs(15); // 整次查询（启动、握手、读取）的总超时
+const CODEX_LIVE_MAX_BYTES: usize = 1024 * 1024;
+const CODEX_LIVE_MAX_LINE: usize = 256 * 1024;
+const CODEX_MAC_BIN: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
 const CODEX_TAIL: usize = 256 * 1024;
 const CODEX_FILES: usize = 6;
 const MAX_WINDOWS: usize = 8;
@@ -66,6 +78,20 @@ pub struct CodexLimits {
 pub struct QuotaState {
     codex: FileCache<Option<CodexLimits>>,
     agy: HashMap<String, (Instant, Option<Body2>)>,
+    /// Codex 实时查询的缓存，按档位目录；后台刷新线程持有同一个 Arc
+    live: HashMap<String, Arc<Mutex<Live>>>,
+    /// 单次模式：采集时等一次实时刷新完成（常驻模式只读缓存，不等）
+    wait_live: bool,
+}
+
+#[derive(Default)]
+struct Live {
+    best: Option<CodexLimits>,
+    ok_at: Option<Instant>,
+    fail_until: Option<Instant>,
+    running: bool,
+    /// 最近一次失败的类型名（不带 stderr / 请求内容）
+    err: Option<&'static str>,
 }
 
 /// agy 缓存里存的不带 id 的主体（Body 不 Clone，另存一份可克隆的）
@@ -78,7 +104,11 @@ struct Body2 {
 
 impl QuotaState {
     pub fn new() -> Self {
-        QuotaState { codex: FileCache::new(), agy: HashMap::new() }
+        QuotaState { codex: FileCache::new(), agy: HashMap::new(), live: HashMap::new(), wait_live: false }
+    }
+
+    pub fn wait_live(&mut self) {
+        self.wait_live = true;
     }
 }
 
@@ -121,10 +151,11 @@ pub fn roll_window(resets_ms: Option<i64>, length_s: Option<f64>, now_ms: i64) -
     }
 }
 
-/// 过期的窗口：旧快照里的用量不再有意义，已用记 0。est=true 且 resets_at 为空 = 当前没有进行中的窗口。
+/// 过期的窗口：旧快照里的用量不再有意义，且不知道真实用量（可能在别处用过），已用记 None。
+/// est=true 且 resets_at 为空 = 没有可信的重置时间。
 pub fn make_window(key: &str, label: &str, used: Option<f64>, resets_ms: Option<i64>, length_s: Option<f64>, now_ms: i64) -> Window {
     let (resets_at, est) = roll_window(resets_ms, length_s, now_ms);
-    Window { key: key.into(), label: label.into(), used: if est { Some(0.0) } else { used }, resets_at, est }
+    Window { key: key.into(), label: label.into(), used: if est { None } else { used }, resets_at, est }
 }
 
 fn str_of(v: Option<&Value>) -> Option<String> {
@@ -304,13 +335,253 @@ fn codex_quota(root: &Path, now_ms: i64, cache: &mut FileCache<Option<CodexLimit
             }
         }
     }
-    let best = best?;
+    codex_body(&best?, now_ms)
+}
+
+fn codex_body(best: &CodexLimits, now_ms: i64) -> Option<Body> {
     let mut wins = codex_windows(&best.rl, now_ms);
     if wins.is_empty() {
         return None;
     }
     wins.truncate(MAX_WINDOWS);
     Some(Body { plan: str_of(best.rl.get("plan_type")), at: best.at, windows: wins })
+}
+
+// ---- Codex 实时查询：本机 `codex app-server` 的 account/rateLimits/read
+
+fn is_exec(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+/// codex 可执行文件：DECK_CODEX_BIN（设置了就只认它，路径无效即没有实时来源）→ PATH 里的 codex → macOS ChatGPT 桌面应用内置的。
+fn codex_bin() -> Option<PathBuf> {
+    let env = std::env::var_os("DECK_CODEX_BIN").map(|v| v.to_string_lossy().trim().to_owned());
+    find_codex(env.as_deref(), std::env::var_os("PATH").as_deref(), Path::new(CODEX_MAC_BIN))
+}
+
+fn find_codex(env_bin: Option<&str>, path: Option<&std::ffi::OsStr>, mac_bin: &Path) -> Option<PathBuf> {
+    if let Some(v) = env_bin.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v)).filter(|p| is_exec(p));
+    }
+    let from_path = path.and_then(|p| std::env::split_paths(p).map(|d| d.join("codex")).find(|c| is_exec(c)));
+    from_path.or_else(|| Some(mac_bin.to_path_buf()).filter(|p| is_exec(p)))
+}
+
+/// account/rateLimits/read 的 result → 与 rollout 的 rate_limits 同形的 {primary, secondary, plan_type}。
+/// 只取账号级的 codex 额度（rateLimitsByLimitId.codex，或 limitId 缺省/为 codex 的 rateLimits），其它字段（credits、账号信息等）一律丢弃。
+fn codex_live_parse(result: &Value) -> Option<Value> {
+    let top = result.get("rateLimits").filter(|v| v.is_object());
+    let rl = match result.get("rateLimitsByLimitId").and_then(|m| m.get("codex")).filter(|v| v.is_object()) {
+        Some(r) => r,
+        None => {
+            let t = top?;
+            if !matches!(t.get("limitId"), None | Some(Value::Null)) && t.get("limitId").and_then(Value::as_str) != Some("codex") {
+                return None;
+            }
+            t
+        }
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["primary", "secondary"] {
+        let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue };
+        let Some(used) = num(w.get("usedPercent")) else { continue };
+        out.insert(
+            key.into(),
+            json!({"used_percent": used, "window_minutes": w.get("windowDurationMins"), "resets_at": w.get("resetsAt")}),
+        );
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let plan = str_of(rl.get("planType")).or_else(|| str_of(top.and_then(|t| t.get("planType"))));
+    out.insert("plan_type".into(), plan.map_or(Value::Null, Value::String));
+    Some(Value::Object(out))
+}
+
+/// 子进程 stdout 的按行读取：总字节与单行长度有上限，带截止时间（poll 等待，不另起线程）。
+struct Lines {
+    out: ChildStdout,
+    deadline: Instant,
+    buf: Vec<u8>,
+    total: usize,
+}
+
+impl Lines {
+    fn next(&mut self) -> Result<Vec<u8>, &'static str> {
+        loop {
+            if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+                let rest = self.buf.split_off(i + 1);
+                let mut line = std::mem::replace(&mut self.buf, rest);
+                line.pop();
+                return if line.len() > CODEX_LIVE_MAX_LINE { Err("TooLarge") } else { Ok(line) };
+            }
+            if self.buf.len() > CODEX_LIVE_MAX_LINE {
+                return Err("TooLarge");
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Timeout");
+            }
+            let mut pfd = libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = (left.as_millis() + 1).min(i32::MAX as u128) as libc::c_int;
+            // SAFETY: pfd 是栈上的有效 pollfd，只传 1 个
+            let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if r < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err("Io");
+            }
+            if r == 0 {
+                continue; // 交给上面的截止时间检查
+            }
+            let mut tmp = [0u8; 65536];
+            let n = match self.out.read(&mut tmp) {
+                Ok(0) => return Err("Eof"),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("Io"),
+            };
+            self.total += n;
+            if self.total > CODEX_LIVE_MAX_BYTES {
+                return Err("TooLarge");
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    /// 等 id=rid 的响应，其它行（通知等）忽略；返回 result。
+    fn response(&mut self, rid: i64) -> Result<Value, &'static str> {
+        loop {
+            let line = self.next()?;
+            let Ok(o) = serde_json::from_slice::<Value>(&line) else { continue };
+            if o.get("id").and_then(Value::as_i64) == Some(rid) {
+                if o.get("error").is_some() {
+                    return Err("Rpc");
+                }
+                return Ok(o.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+}
+
+/// 子进程守卫：无论成功、失败还是 panic，都关 stdin、terminate（必要时 kill）并 wait 回收，不留僵尸。
+struct Reaper(Child);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        // SAFETY: 向自己刚启动、尚未回收的子进程发 SIGTERM
+        unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
+        for _ in 0..40 {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 启动 `<codex> app-server`，握手后读一次限额；返回 codex_live_parse 的结果。失败只返回错误类型名。
+/// argv 列表启动、stderr 丢弃、不设置令牌类环境变量。
+fn codex_live_query(bin: &Path, home: Option<&Path>, timeout: Duration) -> Result<Value, &'static str> {
+    let deadline = Instant::now() + timeout;
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // 默认目录不继承本进程的 CODEX_HOME：实时查询与回退的 rollout 快照必须是同一个档位目录（同一个账号）
+    match home {
+        Some(h) => cmd.env("CODEX_HOME", h),
+        None => cmd.env_remove("CODEX_HOME"),
+    };
+    let mut child = Reaper(cmd.spawn().map_err(|_| "Spawn")?);
+    let mut stdin = child.0.stdin.take().ok_or("Io")?;
+    let out = child.0.stdout.take().ok_or("Io")?;
+    let mut lines = Lines { out, deadline, buf: Vec::new(), total: 0 };
+    let mut send = |o: Value| -> Result<(), &'static str> {
+        let mut b = o.to_string().into_bytes();
+        b.push(b'\n');
+        stdin.write_all(&b).and_then(|_| stdin.flush()).map_err(|_| "Io")
+    };
+    send(json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent-deck", "title": "Agent Deck", "version": "0.1.0"}}}))?;
+    lines.response(1)?;
+    send(json!({"method": "initialized"}))?;
+    send(json!({"id": 2, "method": "account/rateLimits/read"}))?;
+    let result = lines.response(2)?;
+    codex_live_parse(&result).ok_or("Shape")
+}
+
+fn lock(m: &Mutex<Live>) -> MutexGuard<'_, Live> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// 实时缓存里的结果（≤5 分钟）。缓存过期（>60 秒）且没有刷新在跑、不在失败冷却期时，起一个后台线程刷新
+/// （`wait` 时等它跑完再返回）；常驻模式从不等待查询。`find` 只在需要刷新时才调用：找不到 codex 就没有实时来源。
+fn codex_live(entry: &Arc<Mutex<Live>>, home: Option<PathBuf>, wait: bool, find: impl FnOnce() -> Option<PathBuf>) -> Option<CodexLimits> {
+    let now = Instant::now();
+    let spawn = {
+        let mut g = lock(entry);
+        let fresh = g.ok_at.is_some_and(|t| now.duration_since(t) < CODEX_LIVE_TTL);
+        let cooling = g.fail_until.is_some_and(|t| now < t);
+        if fresh || g.running || cooling {
+            None
+        } else {
+            let bin = find();
+            g.running = bin.is_some();
+            if bin.is_none() {
+                // 找不到 codex：同样进入冷却，免得每次采集都重新扫一遍 PATH
+                g.fail_until = Some(now + CODEX_LIVE_FAIL_TTL);
+                g.err = Some("NotFound");
+            }
+            bin
+        }
+    };
+    if let Some(bin) = spawn {
+        let e = Arc::clone(entry);
+        let run = move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| codex_live_query(&bin, home.as_deref(), CODEX_LIVE_TIMEOUT))).unwrap_or(Err("Panic"));
+            let mut g = lock(&e);
+            g.running = false;
+            let t = Instant::now();
+            match r {
+                Ok(rl) => {
+                    g.best = Some(CodexLimits { at: now_ms(), rl });
+                    g.ok_at = Some(t);
+                    g.fail_until = None;
+                    g.err = None;
+                }
+                Err(name) => {
+                    g.fail_until = Some(t + CODEX_LIVE_FAIL_TTL);
+                    g.err = Some(name);
+                }
+            }
+        };
+        match std::thread::Builder::new().name("codex-live".into()).spawn(run) {
+            Ok(h) if wait => {
+                let _ = h.join();
+            }
+            Ok(_) => {}
+            Err(_) => lock(entry).running = false,
+        }
+    }
+    let g = lock(entry);
+    match (&g.best, g.ok_at) {
+        (Some(b), Some(t)) if Instant::now().duration_since(t) <= CODEX_LIVE_STALE => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// 先看实时缓存（≤5 分钟），有就用；否则回退到 rollout 快照。
+fn codex_best(root: &Path, now_ms: i64, st: &mut QuotaState) -> Option<Body> {
+    let entry = Arc::clone(st.live.entry(root.to_string_lossy().into_owned()).or_default());
+    let home = (root != expand_user("~/.codex")).then(|| root.to_path_buf());
+    codex_live(&entry, home, st.wait_live, codex_bin).and_then(|l| codex_body(&l, now_ms)).or_else(|| codex_quota(root, now_ms, &mut st.codex))
 }
 
 // ---------------------------------------------------------------- Antigravity
@@ -459,7 +730,7 @@ pub fn collect(sources: &[Source], now_ms: i64, st: &mut QuotaState) -> Vec<Quot
         let label_of = |dflt: &str| s.label.as_str().filter(|l| !l.is_empty()).unwrap_or(dflt).to_owned();
         let (body, label) = match s.kind.as_deref() {
             Some("antigravity") => (agy_quota(&root, now_ms, &mut st.agy), label_of("Antigravity")),
-            Some("codex") => (codex_quota(&root, now_ms, &mut st.codex), label_of("Codex")),
+            Some("codex") => (codex_best(&root, now_ms, st), label_of("Codex")),
             _ => {
                 // 缺省或未知 kind 都按 Claude 目录处理（与 scan 一致）
                 if seen_dirs.contains(&s.dir.as_str()) {
@@ -518,7 +789,7 @@ mod tests {
         assert_eq!(roll_window(Some(NOW - 1), None, NOW), (None, true));
         assert_eq!(roll_window(None, Some(604800.0), NOW), (None, false));
         let w = make_window("k", "l", Some(80.0), Some(NOW - 1), Some(18000.0), NOW);
-        assert_eq!((w.used, w.resets_at, w.est), (Some(0.0), None, true));
+        assert_eq!((w.used, w.resets_at, w.est), (None, None, true));
     }
 
     #[test]
@@ -534,7 +805,7 @@ mod tests {
         assert_eq!(b.at, at);
         assert_eq!(b.windows.len(), 2);
         assert_eq!((b.windows[0].used, b.windows[0].est), (Some(23.46), false));
-        assert!(b.windows[1].est && b.windows[1].resets_at.unwrap() > NOW && b.windows[1].used == Some(0.0));
+        assert!(b.windows[1].est && b.windows[1].resets_at.unwrap() > NOW && b.windows[1].used.is_none());
         assert!(claude_quota(&d.join("nope"), NOW).is_none());
         fs::write(d.join(CLAUDE_FILE), "坏的").unwrap();
         assert!(claude_quota(&d, NOW).is_none());
@@ -579,7 +850,7 @@ mod tests {
         // 窗口过期：5 小时没有进行中的窗口，7 天顺延
         let late = NOW + 400_000_000;
         let b2 = codex_quota(&d, late, &mut c).unwrap();
-        assert_eq!((b2.windows[0].used, b2.windows[0].resets_at, b2.windows[0].est), (Some(0.0), None, true));
+        assert_eq!((b2.windows[0].used, b2.windows[0].resets_at, b2.windows[0].est), (None, None, true));
         assert!(b2.windows[1].resets_at.unwrap() > late);
         let _ = fs::remove_dir_all(&d);
     }
@@ -693,7 +964,7 @@ mod tests {
         assert_eq!(b.windows[2].key, "g2");
         // 重置时间已过：没有进行中的窗口
         let b2 = agy_parse(&status(), parse_ts("2027-01-16T00:00:00Z").unwrap()).unwrap();
-        assert_eq!((b2.windows[0].used, b2.windows[0].resets_at, b2.windows[0].est), (Some(0.0), None, true));
+        assert_eq!((b2.windows[0].used, b2.windows[0].resets_at, b2.windows[0].est), (None, None, true));
         assert!(agy_parse(&json!({"userStatus": {}}), now).is_none());
         assert!(agy_parse(&json!([]), now).is_none());
     }
@@ -727,6 +998,185 @@ mod tests {
         let q = collect(&sources, NOW, &mut st);
         assert_eq!(q.len(), 1); // 同目录只出一份，用第一个档位的 id；未知 kind 按 Claude 目录处理，同目录并入第一个
         assert_eq!((q[0].id.as_str(), q[0].label.as_str()), ("app", "app"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---------------------------------------------------------------- Codex 实时查询（假 codex，不依赖真实 codex 与网络）
+
+    // 用 POSIX sh 写：CI 的 rust:alpine 镜像里没有 python3。sleep 用 exec 替换本进程，SIGTERM 直接打到同一个 pid，不留孤儿
+    const FAKE: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+mode=$(cat "$d/mode")
+if [ -n "${CODEX_HOME+x}" ]; then h="\"$CODEX_HOME\""; else h=null; fi
+printf '{"argv": ["%s"], "home": %s}\n' "$*" "$h" >> "$d/log"
+echo $$ > "$d/pid"
+while IFS= read -r ln; do
+  [ "$mode" = hang ] && exec sleep 60
+  id=$(printf '%s\n' "$ln" | sed -n 's/^.*"id":\([0-9][0-9]*\).*$/\1/p')
+  case "$ln" in
+    *'"method":"initialize"'*)
+      echo '{"method":"note/x","params":{}}'
+      echo "{\"id\":$id,\"result\":{\"userAgent\":\"fake\"}}" ;;
+    *'"method":"account/rateLimits/read"'*)
+      if [ "$mode" = garbage ]; then
+        echo 'not json'; head -c 300000 /dev/zero | tr '\0' x; echo; continue
+      fi
+      printf '{"id":%s,"result":%s}\n' "$id" "$(cat "$d/result")"
+      exec sleep 30 ;;
+  esac
+done
+"#;
+
+    fn codex_rl() -> Value {
+        json!({"limitId": "codex",
+            "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": NOW / 1000 + 3600},
+            "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": NOW / 1000 + 86400},
+            "planType": "plus", "credits": {"balance": "9"}})
+    }
+
+    fn live_result() -> Value {
+        let mut spark = codex_rl();
+        spark["limitId"] = json!("codex_spark");
+        spark["primary"] = json!({"usedPercent": 77, "windowDurationMins": 300, "resetsAt": 1});
+        json!({"rateLimits": codex_rl(), "rateLimitsByLimitId": {"codex": codex_rl(), "codex_spark": spark}})
+    }
+
+    fn fake(d: &Path, mode: &str, result: &Value) -> PathBuf {
+        let p = d.join("codex");
+        fs::write(&p, FAKE).unwrap();
+        fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        fs::write(d.join("mode"), mode).unwrap();
+        fs::write(d.join("result"), result.to_string()).unwrap();
+        p
+    }
+
+    fn launches(d: &Path) -> usize {
+        fs::read_to_string(d.join("log")).map_or(0, |s| s.lines().count())
+    }
+
+    fn reaped(d: &Path) -> bool {
+        let pid: i32 = fs::read_to_string(d.join("pid")).unwrap().trim().parse().unwrap();
+        // SAFETY: 信号 0 只探测进程是否存在
+        unsafe { libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    }
+
+    fn age(e: &Arc<Mutex<Live>>, secs: u64) {
+        let mut g = lock(e);
+        // 开机不久的主机上单调时钟可能不够往回减：减不动就记为“从没成功过”，对 TTL / 过期判断等价于足够旧
+        g.ok_at = g.ok_at.and_then(|t| t.checked_sub(Duration::from_secs(secs)));
+    }
+
+    #[test]
+    fn live_parse() {
+        let r = codex_live_parse(&live_result()).unwrap();
+        assert_eq!(r["plan_type"], "plus");
+        assert!(!r.to_string().contains("credits"));
+        let wins = codex_windows(&r, NOW);
+        let got: Vec<_> = wins.iter().map(|w| (w.key.as_str(), w.label.as_str(), w.used, w.est)).collect();
+        assert_eq!(got, vec![("primary", "5 小时", Some(0.0), false), ("secondary", "7 天", Some(100.0), false)]);
+        assert_eq!(wins[0].resets_at, Some((NOW / 1000 + 3600) * 1000));
+        // 没有 by-id：用 rateLimits（limitId 为空或 codex）
+        assert!(codex_live_parse(&json!({"rateLimits": codex_rl()})).is_some());
+        let mut nolid = codex_rl();
+        nolid["limitId"] = Value::Null;
+        assert!(codex_live_parse(&json!({"rateLimits": nolid})).is_some());
+        // 按模型单列的额度不当账号级
+        let mut spark = codex_rl();
+        spark["limitId"] = json!("codex_spark");
+        assert!(codex_live_parse(&json!({"rateLimits": spark})).is_none());
+        // 畸形 / 缺窗口
+        for bad in [json!(null), json!([]), json!({}), json!({"rateLimits": {"limitId": "codex"}}),
+                    json!({"rateLimits": {"primary": {"usedPercent": "x"}}}), json!({"rateLimitsByLimitId": {"codex": "x"}})] {
+            assert!(codex_live_parse(&bad).is_none(), "{bad}");
+        }
+        let r = codex_live_parse(&json!({"rateLimits": {"primary": {"usedPercent": 5, "windowDurationMins": 45, "resetsAt": NOW / 1000 + 5}}})).unwrap();
+        assert_eq!(codex_windows(&r, NOW)[0].label, "45 分钟");
+        assert!(r["plan_type"].is_null());
+    }
+
+    #[test]
+    fn live_find_codex() {
+        let d = tmp("findcodex");
+        let bin = d.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let none = d.join("none");
+        assert!(find_codex(None, Some(bin.as_os_str()), &none).is_none());
+        let exe = fake(&bin, "ok", &json!({}));
+        assert_eq!(find_codex(None, Some(bin.as_os_str()), &none), Some(exe.clone()));
+        assert_eq!(find_codex(Some(exe.to_str().unwrap()), None, &none), Some(exe.clone()));
+        assert!(find_codex(Some("/nonexistent/codex"), Some(bin.as_os_str()), &exe).is_none()); // 设置了就只认它
+        assert_eq!(find_codex(Some(""), None, &exe), Some(exe.clone())); // 空串视为没设置，落到 macOS 内置路径
+        fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(find_codex(None, Some(bin.as_os_str()), &none).is_none()); // 不可执行
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn live_query_and_cache_with_fake_codex() {
+        let d = tmp("livefake");
+        let home = d.join("home");
+        let b = fake(&d, "ok", &live_result());
+        // 正常查询，CODEX_HOME 传给子进程，子进程已回收
+        let r = codex_live_query(&b, Some(&home), Duration::from_secs(10)).unwrap();
+        assert_eq!((r["primary"]["used_percent"].as_f64(), r["secondary"]["used_percent"].as_f64()), (Some(0.0), Some(100.0)));
+        let log: Value = serde_json::from_str(fs::read_to_string(d.join("log")).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(log, json!({"argv": ["app-server"], "home": home.to_str().unwrap()}));
+        assert!(reaped(&d));
+        let _ = fs::remove_file(d.join("log"));
+
+        // 超时：被杀掉且回收
+        fake(&d, "hang", &json!({}));
+        let t0 = Instant::now();
+        assert_eq!(codex_live_query(&b, None, Duration::from_secs(1)).unwrap_err(), "Timeout");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        assert!(reaped(&d));
+        // 单行超过上限
+        fake(&d, "garbage", &json!({}));
+        assert_eq!(codex_live_query(&b, None, Duration::from_secs(10)).unwrap_err(), "TooLarge");
+        assert!(reaped(&d));
+        // 非账号级额度：视为失败
+        fake(&d, "ok", &json!({"rateLimits": {"limitId": "codex_spark", "primary": {"usedPercent": 9}}}));
+        assert_eq!(codex_live_query(&b, None, Duration::from_secs(10)).unwrap_err(), "Shape");
+        let _ = fs::remove_file(d.join("log"));
+
+        // 缓存：TTL 内不重复启动；过 60 秒后台刷新、期间仍返回旧值；超过 5 分钟视为没有；失败后 120 秒内不重试
+        fake(&d, "ok", &live_result());
+        let e: Arc<Mutex<Live>> = Arc::default();
+        let find = || Some(b.clone());
+        let l = codex_live(&e, None, true, find).unwrap();
+        assert_eq!(codex_body(&l, NOW).unwrap().plan.as_deref(), Some("plus"));
+        assert!((l.at - now_ms()).abs() < 5000);
+        assert!(codex_live(&e, None, true, find).is_some());
+        assert_eq!(launches(&d), 1);
+        age(&e, 61);
+        assert!(codex_live(&e, None, true, find).is_some());
+        assert_eq!(launches(&d), 2);
+        age(&e, 301);
+        fake(&d, "garbage", &json!({}));
+        assert!(codex_live(&e, None, true, find).is_none());
+        assert_eq!(launches(&d), 3);
+        assert!(codex_live(&e, None, true, find).is_none());
+        assert_eq!(launches(&d), 3);
+        assert_eq!(lock(&e).err, Some("TooLarge"));
+
+        // 不等待模式：首次返回 None 并在后台刷新，采集函数不阻塞
+        fake(&d, "ok", &live_result());
+        let e2: Arc<Mutex<Live>> = Arc::default();
+        assert!(codex_live(&e2, None, false, find).is_none());
+        for _ in 0..100 {
+            if !lock(&e2).running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(codex_live(&e2, None, false, find).is_some());
+        // 找不到 codex：没有实时来源，也不留下“刷新中”
+        let e3: Arc<Mutex<Live>> = Arc::default();
+        assert!(codex_live(&e3, None, true, || None).is_none());
+        assert!(!lock(&e3).running);
+        assert_eq!(lock(&e3).err, Some("NotFound"));
+        // 冷却期内不再查找
+        assert!(codex_live(&e3, None, true, || panic!("冷却期内不该再找 codex")).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 }

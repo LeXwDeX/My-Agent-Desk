@@ -6,11 +6,13 @@
 
 重置时间一律取来源给的实测值，不写死任何周期锚点。窗口已过期时（数据是旧快照）：长窗口（>24 小时，如周窗口）按自身长度
 从上一次的重置时间顺延到下一个未来时刻；短窗口（如 5 小时，从首次使用起算）和长度未知的窗口没有可信的下一个重置时间。
-两种情况都是 est=True、已用记 0，后者 resets_at 为空，表示“当前没有进行中的窗口”。
+两种情况都是 est=True、已用为 None（过期后不知道真实用量），后者 resets_at 为空，表示“没有可信的重置时间”。
 
 - Claude：Claude Code 的 statusline 脚本（deploy/claude-statusline-capture.py）把 stdin 里的 rate_limits
   写到 <配置目录>/agent-deck-rate-limits.json，这里只读该文件。
-- Codex：读 ~/.codex/sessions 里最近的 rollout（*.jsonl）里最后一条 token_count 事件的 rate_limits（免凭据，是上次使用时的快照）。
+- Codex：优先让本机 `codex app-server` 查询账号的限额（实时；只用 Codex 自己的登录态，这里不读取也不保存任何令牌，
+  只取限额数字）；找不到 codex、查询失败或结果超过 5 分钟时，回退到 ~/.codex/sessions 里最近 rollout 里最后一条
+  token_count 事件的 rate_limits（免凭据，是上次使用时的快照）。实时查询在后台线程里刷新，采集函数只读缓存。
 - Antigravity：调本机 language server 的 GetUserStatus（只连 127.0.0.1，令牌取自 daemon/hub_*.json，仅在进程内使用，
   不打印、不落盘、不上报；返回的账号信息一律丢弃，只取套餐名与各模型组的额度）。
 
@@ -22,6 +24,10 @@ import http.client
 import json
 import os
 import re
+import select
+import shutil
+import subprocess
+import threading
 import time
 import urllib.request
 from datetime import datetime
@@ -32,6 +38,13 @@ AGY_TTL = 30.0          # Antigravity 接口成功后缓存多久
 AGY_FAIL_TTL = 15.0     # 失败后多久再试
 AGY_TIMEOUT = 2.0
 AGY_MAX_BYTES = 2 * 1024 * 1024
+CODEX_LIVE_TTL = 60.0         # 实时查询成功后多久再刷新
+CODEX_LIVE_STALE = 300.0      # 实时结果超过这么久就不用了（回退 rollout 快照）
+CODEX_LIVE_FAIL_TTL = 120.0   # 失败后多久再试
+CODEX_LIVE_TIMEOUT = 15.0     # 整次查询（启动、握手、读取）的总超时
+CODEX_LIVE_MAX_BYTES = 1024 * 1024
+CODEX_LIVE_MAX_LINE = 256 * 1024
+CODEX_MAC_BIN = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 CODEX_TAIL = 256 * 1024
 CODEX_FILES = 6         # sessions 与 archived_sessions 各看最近这么多个 rollout 文件
 MAX_WINDOWS = 8
@@ -46,6 +59,8 @@ _AGY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRe
 
 _AGY_CACHE: dict[str, tuple[float, dict | None]] = {}
 _CODEX_CACHE: dict[str, tuple[tuple, dict | None]] = {}
+_LIVE_LOCK = threading.Lock()
+_LIVE: dict[str, dict] = {}  # 档位目录 → {"best": {"at", "rl"}|None, "ok_at", "fail_until"（monotonic）, "running", "err"}
 
 # Claude statusline 的窗口：key → (显示名, 窗口秒数)
 CLAUDE_WINDOWS = {"five_hour": ("5 小时", 5 * 3600), "seven_day": ("7 天", 7 * 86400)}
@@ -76,11 +91,12 @@ def roll_window(resets_ms: int | None, length_s: float | None, now_ms: int) -> t
 
 
 def make_window(key: str, label: str, used, resets_ms, length_s, now_ms: int) -> dict:
-    """过期的窗口：旧快照里的用量不再有意义，已用记 0。est=True 且 resets_at 为空 = 当前没有进行中的窗口。"""
+    """过期的窗口：旧快照里的用量不再有意义，且不知道真实用量（可能在别处用过），已用记 None。
+    est=True 且 resets_at 为空 = 没有可信的重置时间。"""
     used = _pct(used)
     resets, est = roll_window(resets_ms, length_s, now_ms)
     if est:
-        used = 0.0
+        used = None
     return {"key": key, "label": label, "used": used, "resets_at": resets, "est": est}
 
 
@@ -239,7 +255,178 @@ def _codex_recent_files(root: Path) -> list[Path]:
     return out
 
 
+# ---- Codex 实时查询：本机 `codex app-server` 的 account/rateLimits/read
+
+def codex_bin() -> str | None:
+    """codex 可执行文件：DECK_CODEX_BIN（设置了就只认它，路径无效即没有实时来源）→ PATH 里的 codex → macOS ChatGPT 桌面应用内置的。"""
+    env = os.environ.get("DECK_CODEX_BIN", "").strip()
+    cands = [env] if env else [shutil.which("codex") or "", CODEX_MAC_BIN]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def codex_live_parse(result) -> dict | None:
+    """account/rateLimits/read 的 result → 与 rollout 的 rate_limits 同形的 {"primary", "secondary", "plan_type"}。
+    只取账号级的 codex 额度（rateLimitsByLimitId.codex，或 limitId 缺省/为 codex 的 rateLimits），其它字段（credits、账号信息等）一律丢弃。"""
+    if not isinstance(result, dict):
+        return None
+    by_id = result.get("rateLimitsByLimitId")
+    rl = by_id.get("codex") if isinstance(by_id, dict) else None
+    top = result.get("rateLimits") if isinstance(result.get("rateLimits"), dict) else None
+    if not isinstance(rl, dict):
+        if top is None or top.get("limitId") not in (None, "codex"):
+            return None
+        rl = top
+    out: dict = {}
+    for key in ("primary", "secondary"):
+        w = rl.get(key)
+        used = _num(w.get("usedPercent")) if isinstance(w, dict) else None
+        if used is not None:
+            out[key] = {"used_percent": used, "window_minutes": w.get("windowDurationMins"), "resets_at": w.get("resetsAt")}
+    if not out:
+        return None
+    plan = rl.get("planType") if isinstance(rl.get("planType"), str) else (top or {}).get("planType")
+    out["plan_type"] = plan if isinstance(plan, str) else None
+    return out
+
+
+class _Lines:
+    """子进程 stdout 的按行读取：总字节与单行长度有上限，带截止时间。"""
+
+    def __init__(self, fd: int, deadline: float):
+        self.fd, self.deadline, self.buf, self.total = fd, deadline, b"", 0
+        self.poll = select.poll()
+        self.poll.register(fd, select.POLLIN)
+
+    def next(self) -> bytes:
+        while True:
+            i = self.buf.find(b"\n")
+            if i >= 0:
+                line, self.buf = self.buf[:i], self.buf[i + 1:]
+                if len(line) > CODEX_LIVE_MAX_LINE:
+                    raise OverflowError("line")
+                return line
+            if len(self.buf) > CODEX_LIVE_MAX_LINE:
+                raise OverflowError("line")
+            left = self.deadline - time.monotonic()
+            if left <= 0 or not self.poll.poll(int(left * 1000) + 1):  # poll 不受 select 的 FD_SETSIZE（1024）限制
+                raise TimeoutError("timeout")
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                raise EOFError("eof")
+            self.total += len(chunk)
+            if self.total > CODEX_LIVE_MAX_BYTES:
+                raise OverflowError("total")
+            self.buf += chunk
+
+    def response(self, rid: int):
+        """等 id=rid 的响应，其它行（通知等）忽略；返回 result。"""
+        while True:
+            try:
+                o = json.loads(self.next())
+            except ValueError:
+                continue
+            if isinstance(o, dict) and type(o.get("id")) is int and o["id"] == rid:
+                if "error" in o:
+                    raise ValueError("rpc error")
+                return o.get("result")
+
+
+def codex_live_query(bin_path: str, home: Path | None = None, timeout: float = CODEX_LIVE_TIMEOUT) -> dict | None:
+    """启动 `<codex> app-server`，握手后读一次限额；返回 codex_live_parse 的结果（结构不对为 None）。传输失败抛异常（调用方只记类型名）。
+    argv 列表启动、stderr 丢弃、不设置令牌类环境变量；结束时 terminate（必要时 kill）并 wait 回收。"""
+    env = dict(os.environ)
+    env.pop("CODEX_HOME", None)  # 默认目录不继承本进程的 CODEX_HOME：实时查询与回退的 rollout 快照必须是同一个档位目录
+    if home is not None:
+        env["CODEX_HOME"] = str(home)
+    p = subprocess.Popen([bin_path, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=env)
+    try:
+        lines = _Lines(p.stdout.fileno(), time.monotonic() + timeout)
+
+        def send(o):
+            p.stdin.write((json.dumps(o) + "\n").encode())
+            p.stdin.flush()
+
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent-deck", "title": "Agent Deck", "version": "0.1.0"}}})
+        lines.response(1)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read"})
+        return codex_live_parse(lines.response(2))
+    finally:
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        p.terminate()
+        try:
+            p.wait(2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+
+
+def _live_refresh(key: str, bin_path: str, home: Path | None) -> None:
+    rl, err = None, "ValueError"  # 结构不对（缺窗口等）按失败处理
+    try:
+        rl = codex_live_query(bin_path, home)
+    except Exception as e:  # noqa: BLE001  只记类型名，不带 stderr / 请求内容
+        err = type(e).__name__
+    finally:
+        with _LIVE_LOCK:
+            st = _LIVE.get(key)  # 缓存在刷新期间被清掉（如测试 setUp）时不重建条目，也不在后台线程里抛 KeyError
+            if st is None:
+                pass
+            elif rl is not None:
+                st.update(running=False, best={"at": int(time.time() * 1000), "rl": rl}, ok_at=time.monotonic(), fail_until=0.0, err=None)
+            else:
+                st.update(running=False, fail_until=time.monotonic() + CODEX_LIVE_FAIL_TTL, err=err)
+
+
+def codex_live(root: Path) -> dict | None:
+    """实时缓存里的 {"at", "rl"}（≤5 分钟）。缓存过期（>60 秒）且没有刷新在跑、不在失败冷却期时，在后台线程里刷新；
+    本函数从不等待查询。找不到 codex 就没有实时来源。"""
+    key, now = str(root), time.monotonic()
+    with _LIVE_LOCK:
+        st = _LIVE.setdefault(key, {"best": None, "ok_at": 0.0, "fail_until": 0.0, "running": False, "err": None})
+        best = st["best"] if st["best"] and now - st["ok_at"] <= CODEX_LIVE_STALE else None
+        fresh = st["best"] is not None and now - st["ok_at"] < CODEX_LIVE_TTL
+        if not fresh and not st["running"] and now >= st["fail_until"]:
+            b = codex_bin()
+            if b:
+                home = root if root != Path(os.path.expanduser("~/.codex")) else None
+                st["running"] = True
+                try:
+                    threading.Thread(target=_live_refresh, args=(key, b, home), daemon=True, name="codex-live").start()
+                except RuntimeError:
+                    st["running"] = False
+            else:  # 找不到 codex：同样进入冷却，免得每次采集都在锁里重新扫一遍 PATH
+                st.update(fail_until=now + CODEX_LIVE_FAIL_TTL, err="NotFound")
+        return best
+
+
+def _codex_body(best: dict, now_ms: int) -> dict | None:
+    wins = _codex_windows(best["rl"], now_ms)
+    if not wins:
+        return None
+    plan = best["rl"].get("plan_type")
+    return {"plan": plan if isinstance(plan, str) else None, "at": best["at"], "windows": wins[:MAX_WINDOWS]}
+
+
 def codex_quota(root: Path, now_ms: int) -> dict | None:
+    """先看实时缓存（≤5 分钟），有就用；否则回退到 rollout 快照。"""
+    live = codex_live(root)
+    if live is not None:
+        body = _codex_body(live, now_ms)
+        if body:
+            return body
+    return _codex_rollout_quota(root, now_ms)
+
+
+def _codex_rollout_quota(root: Path, now_ms: int) -> dict | None:
     files = _codex_recent_files(root)
     best = None
     for f in files:
@@ -250,13 +437,7 @@ def codex_quota(root: Path, now_ms: int) -> dict | None:
     prefix = str(root).rstrip(os.sep) + os.sep  # 带分隔符，免得 ~/.codex 把 ~/.codex-work 的缓存也清掉
     for k in [k for k in _CODEX_CACHE if k.startswith(prefix) and k not in keep]:
         del _CODEX_CACHE[k]  # 不再被看到的文件从缓存里清掉
-    if best is None:
-        return None
-    wins = _codex_windows(best["rl"], now_ms)
-    if not wins:
-        return None
-    plan = best["rl"].get("plan_type")
-    return {"plan": plan if isinstance(plan, str) else None, "at": best["at"], "windows": wins[:MAX_WINDOWS]}
+    return _codex_body(best, now_ms) if best else None
 
 
 # ---------------------------------------------------------------- Antigravity
