@@ -1,0 +1,126 @@
+// 订阅用量前端单测：从 index.html / classic.html 抽出 <quota> 段落，验证百分比、倒计时、陈旧提示与转义。
+// 运行：node --test tests/*.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const read = (file) => readFileSync(new URL("../" + file, import.meta.url), "utf8");
+const block = (file) => {
+  const m = read(file).match(/\/\/ <quota>[^\n]*\n([\s\S]*?)\/\/ <\/quota>/);
+  assert.ok(m, file + " 里找不到 <quota> 段落");
+  return m[0];
+};
+const load = (file) => {
+  // h() 取页面里真正在用的那一份，保证“经 h() 转义”测的是页面代码
+  const hm = read(file).match(/function h\(s\)\{[^\n]*\}|const h = s => [^\n]*;/);
+  assert.ok(hm, file + " 里找不到 h()");
+  const sCol = (id) => "var(--" + String(id || "").split("@")[0] + ")";
+  return new Function(hm[0] + "\nconst sCol=" + sCol.toString() + ";\n" + block(file) +
+    "\nreturn {quotaPct,quotaLevel,quotaReset,quotaAge,quotaHtml};")();
+};
+
+const MIN = 60e3, HOUR = 3600e3;
+const NOW = new Date(2026, 11, 9, 12, 0, 0).getTime();
+
+test("两个页面的 <quota> 段落一致", () => {
+  assert.equal(block("index.html"), block("classic.html"));
+});
+
+for (const file of ["index.html", "classic.html"]) {
+  const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml } = load(file);
+  const mk = (over = {}, win = {}) => [{ id: "app", label: "Claude", plan: "max", at: NOW - MIN,
+    windows: [{ key: "five_hour", label: "5 小时", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
+
+  test(file + "：百分比取整与着色阈值", () => {
+    assert.equal(quotaPct(23.5), 24);
+    assert.equal(quotaPct(-5), 0);
+    assert.equal(quotaPct(250), 100);
+    for (const bad of [null, undefined, "", "x", NaN, {}]) assert.equal(quotaPct(bad), null);
+    assert.equal(quotaLevel(null), "na");
+    assert.equal(quotaLevel(79), "ok");
+    assert.equal(quotaLevel(80), "warn");
+    assert.equal(quotaLevel(94), "warn");
+    assert.equal(quotaLevel(95), "crit");
+    assert.equal(quotaLevel(100), "crit");
+  });
+
+  test(file + "：倒计时文案", () => {
+    assert.equal(quotaReset(NOW + 2.5 * HOUR, NOW, false), "2 小时 30 分后重置");
+    assert.equal(quotaReset(NOW + 2 * HOUR, NOW, false), "2 小时后重置");
+    assert.equal(quotaReset(NOW + 12 * MIN, NOW, false), "12 分后重置");
+    assert.equal(quotaReset(NOW + 20e3, NOW, false), "不到 1 分钟后重置");
+    assert.equal(quotaReset(NOW + 48 * HOUR, NOW, false), "48 小时后重置");
+    assert.equal(quotaReset(null, NOW, false), "");
+    assert.equal(quotaReset(undefined, NOW, false), "");
+    assert.equal(quotaReset("abc", NOW, false), "");
+  });
+
+  test(file + "：已过期的 resets_at", () => {
+    assert.equal(quotaReset(NOW - 1, NOW, false), "已过重置时间");
+    assert.equal(quotaReset(NOW, NOW, true), "已过重置时间");
+    const html = quotaHtml(mk({}, { resets_at: NOW - HOUR }), NOW);
+    assert.match(html, /class="qw ok exp"/);
+    assert.match(html, /已过重置时间/);
+  });
+
+  test(file + "：est 有重置点 → 前面标“约”", () => {
+    assert.equal(quotaReset(NOW + 3 * HOUR, NOW, true), "约 3 小时后重置");
+    assert.match(quotaHtml(mk({}, { used: 0, est: true, resets_at: NOW + 3 * HOUR }), NOW), /约 3 小时后重置/);
+  });
+
+  test(file + "：est 且 resets_at 为 null → 窗口未开始，不显示倒计时也不标“约”", () => {
+    assert.equal(quotaReset(null, NOW, true), "窗口未开始");
+    const html = quotaHtml(mk({}, { used: 0, est: true, resets_at: null }), NOW);
+    assert.match(html, /窗口未开始/);
+    assert.doesNotMatch(html, /约|后重置/);
+    assert.match(html, /剩余 100%/);
+  });
+
+  test(file + "：超过 48 小时显示本地的星期 + 时刻", () => {
+    const sun = new Date(2026, 11, 13, 21, 17).getTime();            // 2026-12-13 是周日
+    assert.equal(new Date(sun).getDay(), 0);
+    assert.equal(quotaReset(sun, NOW, false), "周日 21:17 重置");
+    assert.equal(quotaReset(sun, NOW, true), "约 周日 21:17 重置");
+    assert.equal(quotaReset(new Date(2026, 11, 14, 9, 5).getTime(), NOW, false), "周一 09:05 重置");
+  });
+
+  test(file + "：陈旧快照", () => {
+    assert.equal(quotaAge(NOW - 15 * MIN, NOW), "");                  // 恰好 15 分钟不算旧
+    assert.equal(quotaAge(NOW - 16 * MIN, NOW), "16 分钟前的数据");
+    assert.equal(quotaAge(NOW - 5 * HOUR - 10 * MIN, NOW), "5 小时前的数据");
+    assert.equal(quotaAge(NOW - 15 * 24 * HOUR, NOW), "15 天前的数据");
+    assert.equal(quotaAge(null, NOW), "");
+    assert.equal(quotaAge(NOW + HOUR, NOW), "");                      // 时钟偏差：快照时间在未来
+    const fresh = quotaHtml(mk(), NOW), stale = quotaHtml(mk({ at: NOW - 3 * HOUR }), NOW);
+    assert.doesNotMatch(fresh, /stale|前的数据/);
+    assert.match(stale, /class="qd stale"/);
+    assert.match(stale, /3 小时前的数据/);
+  });
+
+  test(file + "：null / 缺失字段 / 非法输入不抛错", () => {
+    for (const bad of [undefined, null, {}, "x", 5, []]) assert.equal(quotaHtml(bad, NOW), "");
+    assert.doesNotThrow(() => quotaHtml([null, 3, "x", {}, { windows: "x" }, { id: "codex", windows: [null, {}, { used: null }] }], NOW));
+    const html = quotaHtml(mk({ plan: null }, { used: null, resets_at: null }), NOW);
+    assert.match(html, /剩余 —/);
+    assert.match(html, /class="qw na"/);
+    assert.match(html, /width:0%/);
+    assert.doesNotMatch(html, /<small>|title="已用/);
+  });
+
+  test(file + "：已用百分比、剩余与颜色等级", () => {
+    const html = quotaHtml(mk({ id: "codex" }, { used: 96.2 }), NOW);
+    assert.match(html, /class="qw crit"/);
+    assert.match(html, /width:96%/);
+    assert.match(html, /剩余 4%/);
+    assert.match(html, /--qc:var\(--codex\)/);
+    assert.match(quotaHtml(mk({}, { used: 85 }), NOW), /class="qw warn"/);
+  });
+
+  test(file + "：恶意 label / plan 经 h() 转义", () => {
+    const evil = "<script>alert(1)</script>";
+    const html = quotaHtml([{ id: 'a"><img src=x>', label: evil, plan: evil, at: NOW,
+      windows: [{ key: "k", label: evil, used: 10, resets_at: NOW + HOUR }] }], NOW);
+    assert.doesNotMatch(html, /<script|<img/i);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  });
+}

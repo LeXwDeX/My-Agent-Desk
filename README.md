@@ -191,7 +191,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `id` | 档位 id，须匹配 `^[a-z0-9_-]{1,24}$` |
 | `label` | 显示名 |
 | `dir` | 该档位的配置目录，支持 `~` |
-| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”） |
+| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”）；`"codex"` 只采 Codex 的订阅用量，不采会话（见下文“订阅用量”） |
 | `entry` | 按会话 `entrypoint` 过滤：`null` 不过滤，`"x"` 等于 x，`"!x"` 不等于 x。同一目录下多个档位按列表顺序匹配，先匹配到的生效 |
 | `model_label` | 可选，强制该档位统一显示的模型名。默认不设：原样显示调用时用的模型名（transcript 的 `requestedModel`，如 `qwen-max[1m]`），旧记录没有该字段时显示 `message.model` |
 
@@ -211,6 +211,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `ds` | claude-ds | `~/.claude-deepseek` | 不过滤 | - |
 | `qwen` | claude-qwen | `~/.claude-qwen` | 不过滤 | - |
 | `agy` | Antigravity | `~/.gemini/antigravity` | `kind: "antigravity"`，不适用 | - |
+| `codex` | Codex | `~/.codex` | `kind: "codex"`，只采用量，不适用 | - |
 
 新增档位后，为新 `id` 加上颜色，否则会使用默认灰色。`index.html` 需改三处：
 
@@ -252,6 +253,23 @@ docker compose -f docker-compose.local.yml up -d --build
 Antigravity 没有进程登记，没在运行的会话一律算“已完成”。数据格式是私有的、无文档，字段解析失败时对应信息留空，不影响其它档位。`deck-push` 开启 `--redact` 时，Antigravity 的标题只用项目名，不上报子 agent 任务描述和最后动作。Linux 容器版推送暂不支持 Antigravity：compose 里 `DECK_SOURCES` 是显式列表，且 WAL 库的 `-wal`/`-shm` 单文件只读挂载在容器里行为不可靠（文件不存在时 Docker 会在宿主机建同名目录、重建后读到旧 inode），也不要挂整个目录（`daemon/` 里有本地接口的令牌）。Windows 同样尚未验证。
 
 采集是只读打开，不改会话数据，但 SQLite 打开 WAL 库时可能在 Antigravity 目录里留下空的 `-wal` 和非空的 `-shm`（共享内存索引）文件，采集器已把空 `-wal` 排除在“有活动”的判断之外。已知局限：没有进程登记，Antigravity 异常退出后残留的运行中标记会让会话一直显示为工作中；只读取最近修改的 300 条会话。
+
+### 订阅用量
+
+顶部统计区下方显示各订阅的限额窗口（已用/剩余百分比、重置倒计时），`server.py` 与 `deck-push` 口径一致，输出 `state.quotas`：
+
+```json
+{"id": "codex", "label": "Codex", "plan": "plus", "at": 1796000000000,
+ "windows": [{"key": "primary", "label": "5 小时", "used": 30.0, "resets_at": 1796003600000, "est": false}]}
+```
+
+| 订阅 | 数据来源 | 说明 |
+| --- | --- | --- |
+| Claude | Claude Code 的 statusLine 把 stdin 里的 `rate_limits`（5 小时 / 7 天窗口）写到 `<配置目录>/agent-deck-rate-limits.json` | 只对 Claude.ai 订阅账号有效，且要等会话收到第一次 API 响应后才有数据。`deploy/claude-statusline-capture.py install` 配置 `settings.json` 的 `statusLine`（已有 statusLine 时串联保留原命令，原配置备份在 `settings.json.bak-agent-deck`），`uninstall` 还原；macOS 的 `install-push.sh` 会自动执行 install |
+| Codex | `~/.codex/sessions`、`archived_sessions` 里最近 rollout（`.jsonl` 或压缩后的 `.jsonl.zst`）最后一条 `token_count` 事件的 `rate_limits` | 免凭据，是上一次使用时的快照；读 `.zst` 需要 Python 3.14+（`server.py`）或 `deck-push`（内置解压） |
+| Antigravity | 调本机 language server 的 `GetUserStatus`（只连 `127.0.0.1`，端口与令牌取自 `daemon/hub_*.json`，且要求文件属当前用户、进程仍存活） | 令牌只在进程内使用，不打印、不落盘、不上报；返回里的账号信息一律不读，只取套餐名与各模型的额度，按“重置时间 + 剩余比例”分组。接口结果缓存 30 秒（失败 15 秒后重试） |
+
+重置时间一律取来源给的实测值，不写死任何周期锚点（各人的周期不同）。窗口的重置时间已过（数据是旧快照）时：周窗口按自身长度顺延到下一个未来时刻；5 小时这类从首次使用起算的短窗口没有可信的下一个重置时间。两种情况都标 `est: true`、已用记 0，后者 `resets_at` 为空，前端显示“窗口未开始”。任何一项采集失败只让该订阅缺席，不影响会话采集。Linux 容器版暂不支持这些订阅用量；Windows 尚未验证。
 
 ### 主会话
 

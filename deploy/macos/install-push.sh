@@ -46,6 +46,8 @@ cp "$BUILT" "$BIN.new"
 chmod 755 "$BIN.new"
 mv -f "$BIN.new" "$BIN"
 rm -f "$APP/server.py"                 # 清理旧版 Python 采集器
+# Claude 订阅用量：statusLine 脚本把 rate_limits 落盘（已有 statusLine 时串联保留原命令；失败不影响推送安装）
+python3 "$REPO/deploy/claude-statusline-capture.py" install || print -u2 "statusLine 配置未完成，Claude 订阅用量暂不上报（其余不受影响）"
 rm -f "$APP/sources.json"              # 每次安装按参数重新决定是否写入档位文件
 [[ -n "$SOURCES" ]] && cp "$SOURCES" "$APP/sources.json"
 x() { print -r -- "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }

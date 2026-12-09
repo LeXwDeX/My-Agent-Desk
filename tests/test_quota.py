@@ -1,0 +1,153 @@
+"""订阅用量采集单测：临时目录造数据，不碰真实配置，不联网。
+运行：python3 -m unittest discover -s tests
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import quota  # noqa: E402
+import server  # noqa: E402
+
+NOW = 1_800_000_000_000  # 毫秒
+DAY = 86_400_000
+
+
+def tc(ts, p5, p7, r5, r7):
+    return json.dumps({"timestamp": ts, "payload": {"type": "token_count", "rate_limits": {
+        "primary": {"used_percent": p5, "window_minutes": 300, "resets_at": r5},
+        "secondary": {"used_percent": p7, "window_minutes": 10080, "resets_at": r7},
+        "plan_type": "plus"}}})
+
+
+class RollTest(unittest.TestCase):
+    def test_rules(self):
+        self.assertEqual(quota.roll_window(NOW + 1000, 604800, NOW), (NOW + 1000, False))
+        r, est = quota.roll_window(NOW - 10 * DAY, 604800, NOW)
+        self.assertTrue(est and NOW < r <= NOW + 7 * DAY)
+        self.assertGreater(quota.roll_window(NOW, 604800, NOW)[0], NOW)  # 刚好等于 now 也算过期
+        self.assertEqual(quota.roll_window(NOW - 1, 18000, NOW), (None, True))  # 短窗口：没有进行中的窗口
+        self.assertEqual(quota.roll_window(NOW - 1, None, NOW), (None, True))
+        self.assertEqual(quota.roll_window(None, 604800, NOW), (None, False))
+        w = quota.make_window("k", "l", 80, NOW - 1, 18000, NOW)
+        self.assertEqual((w["used"], w["resets_at"], w["est"]), (0.0, None, True))
+
+
+class ClaudeTest(unittest.TestCase):
+    def test_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.assertIsNone(quota.claude_quota(d, NOW))
+            f = {"at": NOW - 60000, "rate_limits": {
+                "five_hour": {"used_percentage": 23.456, "resets_at": (NOW + 3600000) // 1000},
+                "seven_day": {"used_percentage": 41.2, "resets_at": (NOW - DAY) // 1000}, "junk": 1}}
+            (d / quota.CLAUDE_FILE).write_text(json.dumps(f))
+            q = quota.claude_quota(d, NOW)
+            self.assertEqual(q["at"], NOW - 60000)
+            self.assertEqual([(w["used"], w["est"]) for w in q["windows"][:1]], [(23.46, False)])
+            w7 = q["windows"][1]
+            self.assertTrue(w7["est"] and w7["used"] == 0.0 and w7["resets_at"] > NOW)
+            (d / quota.CLAUDE_FILE).write_text("坏的")
+            self.assertIsNone(quota.claude_quota(d, NOW))
+            (d / quota.CLAUDE_FILE).write_text(json.dumps({"at": NOW, "rate_limits": {}}))
+            self.assertIsNone(quota.claude_quota(d, NOW))
+
+
+class CodexTest(unittest.TestCase):
+    def test_latest_snapshot_and_expiry(self):
+        quota._CODEX_CACHE.clear()
+        s = NOW // 1000
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for rel, lines in (
+                ("sessions/2026/12/01/rollout-2026-12-01T01-00-00-a.jsonl", [tc("2027-01-15T07:00:00.000Z", 10, 20, s + 100, s + 200000)]),
+                ("sessions/2026/12/09/rollout-2026-12-09T09-00-00-b.jsonl", [
+                    json.dumps({"timestamp": "2027-01-15T08:00:00.000Z", "payload": {"type": "message"}}),
+                    tc("2027-01-15T08:00:01.000Z", 30, 40, s + 5000, s + 300000),
+                    json.dumps({"timestamp": "2027-01-15T08:00:02.000Z", "payload": {"type": "token_count", "rate_limits": None}})]),
+            ):
+                p = d / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n")
+            q = quota.codex_quota(d, NOW)
+            self.assertEqual(q["plan"], "plus")
+            self.assertEqual([(w["label"], w["used"]) for w in q["windows"]], [("5 小时", 30.0), ("7 天", 40.0)])
+            late = NOW + 400_000_000
+            q2 = quota.codex_quota(d, late)
+            self.assertEqual((q2["windows"][0]["used"], q2["windows"][0]["resets_at"], q2["windows"][0]["est"]), (0.0, None, True))
+            self.assertGreater(q2["windows"][1]["resets_at"], late)
+            self.assertIsNone(quota.codex_quota(d / "none", NOW))
+
+
+STATUS = {"userStatus": {"name": "不读", "email": "不读", "userTier": {"name": "Google AI Pro"},
+                         "cascadeModelConfigData": {"clientModelConfigs": [
+                             {"label": "Gemini 4 Neon (High)", "quotaInfo": {"remainingFraction": 0.1, "resetTime": "2027-01-20T13:17:45Z"}},
+                             {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.1, "resetTime": "2027-01-20T13:17:45Z"}},
+                             {"label": "Gemini 4 Carbon", "quotaInfo": {"remainingFraction": 0.1, "resetTime": "2027-01-20T13:17:45Z"}},
+                             {"label": "Claude Opus 5.5 (Low)", "quotaInfo": {"remainingFraction": 1, "resetTime": "2027-01-15T09:48:14Z"}},
+                             {"label": "无额度模型"},
+                             {"label": "用尽", "quotaInfo": {"resetTime": "2027-01-18T00:00:00Z"}}]}}}
+
+
+class AgyTest(unittest.TestCase):
+    def test_groups_and_exhausted(self):
+        now = quota.parse_iso_ms("2027-01-15T04:00:00Z")
+        q = quota.agy_parse(STATUS, now)
+        self.assertEqual(q["plan"], "Google AI Pro")
+        self.assertEqual([(w["label"], w["used"]) for w in q["windows"]], [("Claude", 0.0), ("用尽", 100.0), ("Gemini", 90.0)])
+        self.assertEqual(q["windows"][2]["key"], "g2")
+        self.assertNotIn("不读", json.dumps(q, ensure_ascii=False))  # 账号信息不进输出
+        q2 = quota.agy_parse(STATUS, quota.parse_iso_ms("2027-01-16T00:00:00Z"))
+        w = q2["windows"][0]
+        self.assertEqual((w["used"], w["resets_at"], w["est"]), (0.0, None, True))
+        self.assertIsNone(quota.agy_parse({"userStatus": {}}, now))
+        self.assertIsNone(quota.agy_parse([], now))
+
+    def test_endpoint_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "daemon").mkdir()
+            w = lambda v: (d / "daemon" / "hub_1.json").write_text(json.dumps(v))  # noqa: E731
+            w({"pid": os.getpid(), "httpPort": 58563, "csrfToken": "abc-123"})
+            self.assertEqual(quota._agy_endpoint(d)[0], 58563)
+            w({"pid": 2_000_000_000, "httpPort": 58563, "csrfToken": "abc-123"})
+            self.assertIsNone(quota._agy_endpoint(d))
+            w({"pid": os.getpid(), "httpPort": 0, "csrfToken": "abc"})
+            self.assertIsNone(quota._agy_endpoint(d))
+            w({"pid": os.getpid(), "httpPort": 1000, "csrfToken": "a b\r\nHost: x"})
+            self.assertIsNone(quota._agy_endpoint(d))
+
+
+class HubTest(unittest.TestCase):
+    def state(self, quotas):
+        return {"now": NOW, "hours": 12, "sources": [], "leads": [], "events": [], "quotas": quotas}
+
+    def test_sanitize_and_merge(self):
+        bad = [{"id": "BAD ID", "at": NOW, "windows": [{"key": "a"}]},
+               {"id": "codex", "label": "Co‮dex", "plan": "plus", "at": NOW,
+                "windows": [{"key": "primary", "label": "5 小时", "used": 1e9, "resets_at": NOW + 1, "est": 1}, "x"]}]
+        c = server.sanitize(self.state(bad))["quotas"]
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0]["label"], "Codex")  # 方向覆盖字符被清掉
+        self.assertEqual(c[0]["windows"][0]["used"], 1000.0)
+        self.assertIs(c[0]["windows"][0]["est"], True)
+        self.assertEqual(server.sanitize({**self.state([]), "quotas": "x"})["quotas"], [])
+        self.assertEqual(server.sanitize({k: v for k, v in self.state([]).items() if k != "quotas"})["quotas"], [])
+
+    def test_hub_multi_device_names(self):
+        h = server.Hub("x", 90)
+        q = [{"id": "codex", "label": "Codex", "plan": None, "at": int(__import__("time").time() * 1000),
+              "windows": [{"key": "p", "label": "5 小时", "used": 5, "resets_at": None, "est": False}]}]
+        h.ingest("A", self.state(q) | {"now": int(__import__("time").time() * 1000)})
+        self.assertEqual([x["label"] for x in h.get()["quotas"]], ["Codex"])
+        h.ingest("B", self.state(q) | {"now": int(__import__("time").time() * 1000)})
+        got = h.get()["quotas"]
+        self.assertEqual(sorted(x["id"] for x in got), ["codex@A", "codex@B"])
+        self.assertEqual(sorted(x["label"] for x in got), ["Codex · A", "Codex · B"])
+
+
+if __name__ == "__main__":
+    unittest.main()
