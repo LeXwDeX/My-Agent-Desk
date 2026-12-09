@@ -24,7 +24,7 @@ MAX_ROWS = 300
 _TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$")
 _MODEL_RE = re.compile(rb"(?:gemini|claude|gpt|qwen|deepseek)-[\w.\-]*\d[\w.\-]*")
 _TOOL_RE = re.compile(rb"call_\d+[^a-z]{1,6}([a-z][a-z_]{2,39})")
-_SUMMARY_RE = re.compile(rb'"toolSummary":"((?:[^"\\]|\\.)*)"')
+_SUMMARY_RE = re.compile(rb'"toolSummary":"((?:[^"\\]|\\.)*)"', re.S)  # re.S：反斜杠后跟换行字节也按一对跳过，同 Rust
 
 # 每个会话库的解析结果按 (mtime, size) 缓存：库只追加写，没变就不重读
 _CACHE: dict[str, tuple[tuple, dict]] = {}
@@ -103,7 +103,9 @@ def project_of(workspace_uris, fallback: str = "antigravity") -> str:
         uris = json.loads(workspace_uris) if isinstance(workspace_uris, str) else workspace_uris
     except ValueError:
         uris = None
-    for u in uris or []:
+    if not isinstance(uris, list):  # 同 Rust 端：只认 JSON 数组，字符串 / 对象不逐字符或逐键当 URI
+        uris = []
+    for u in uris:
         if isinstance(u, str):
             name = Path(unquote(urlparse(u).path)).name
             if name:
@@ -117,14 +119,15 @@ def _ro(path: Path) -> sqlite3.Connection:
 
 
 def _db_stat(path: Path) -> os.stat_result | None:
-    """会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None。"""
+    """会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None。
+    空的 -wal 不算：只读打开 WAL 库时 SQLite 自己会建一个 0 字节的 -wal，它的 mtime 不代表会话有新写入。"""
     try:
         st = path.stat()
     except OSError:
         return None
     try:
         w = path.with_name(path.name + "-wal").stat()
-        if w.st_mtime_ns > st.st_mtime_ns:
+        if w.st_size > 0 and w.st_mtime_ns > st.st_mtime_ns:
             return w
     except OSError:
         pass

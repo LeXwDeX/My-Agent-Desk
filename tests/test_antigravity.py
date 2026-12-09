@@ -171,9 +171,17 @@ class Collect(unittest.TestCase):
 
     def test_fresh_wal_means_working(self):
         self.fx.add("c1", "写在 WAL 里", ago=3600, conv_db={"old": True})
-        (self.fx.root / "conversations" / "c1.db-wal").write_bytes(b"")  # 主库没变，-wal 刚写过
+        (self.fx.root / "conversations" / "c1.db-wal").write_bytes(b"\x37\x7f\x06\x82" + b"\0" * 28)  # 主库没变，-wal 刚写过
         (lead,) = self.run_collect()
         self.assertEqual(lead["status"], "working")
+
+    def test_empty_wal_is_not_activity(self):
+        # 只读打开 WAL 库时 SQLite 会自己建 0 字节的 -wal：不能因此把会话当成正在工作、也不能把最后活动时间推到现在
+        self.fx.add("c1", "只读打开留下的空 WAL", ago=3600, conv_db={"old": True})
+        (self.fx.root / "conversations" / "c1.db-wal").write_bytes(b"")
+        (lead,) = self.run_collect()
+        self.assertEqual(lead["status"], "idle")
+        self.assertLess(lead["last"] / 1000, NOW - 3000)
 
     def test_inactive_status_is_not_running(self):
         self.fx.add("c1", "停着", ago=40 * 3600, status="CASCADE_RUN_STATUS_INACTIVE")

@@ -317,13 +317,14 @@ pub fn detail(p: &Path, _size: u64, _prev: Option<(u64, &Detail)>) -> io::Result
     detail_inner(p).map_err(io::Error::other)
 }
 
-/// 会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None
+/// 会话库是 WAL 模式：写入先落在 `<id>.db-wal`，主库要等 checkpoint 才变。取主库与 -wal 里较新的那个；主库不在返回 None。
+/// 空的 -wal 不算：只读打开 WAL 库时 SQLite 自己会建一个 0 字节的 -wal，它的 mtime 不代表会话有新写入
 fn db_meta(p: &Path) -> Option<fs::Metadata> {
     let m = fs::metadata(p).ok()?;
     let mut w = p.as_os_str().to_owned();
     w.push("-wal");
     match fs::metadata(&w) {
-        Ok(wm) if (wm.mtime(), wm.mtime_nsec()) > (m.mtime(), m.mtime_nsec()) => Some(wm),
+        Ok(wm) if wm.len() > 0 && (wm.mtime(), wm.mtime_nsec()) > (m.mtime(), m.mtime_nsec()) => Some(wm),
         _ => Some(m),
     }
 }
@@ -366,7 +367,9 @@ pub fn archived_ids(root: &Path) -> HashSet<String> {
             continue;
         }
         let Ok(raw) = fs::read(&p) else { continue };
-        let head = outside_quotes(&String::from_utf8_lossy(&raw[..raw.len().min(4096)]));
+        // 同 Python read_text()[:4096]：按字符而不是字节截取，中文标题长时不会提前截掉后面的 archived 字段
+        let head: String = String::from_utf8_lossy(&raw).chars().take(4096).collect();
+        let head = outside_quotes(&head);
         // 同 Python re.search(r"\barchived:\s*true\b")
         let hit = head.match_indices("archived:").any(|(i, _)| {
             let before = head[..i].chars().next_back();
@@ -725,8 +728,20 @@ mod tests {
         let fx = Fx::new("wal");
         fx.add("c1", "写在 WAL 里", 3600.0, "", "", 0, 0);
         fx.conv_db("c1", true);
-        fs::write(fx.0.join("conversations/c1.db-wal"), b"").unwrap();
+        fs::write(fx.0.join("conversations/c1.db-wal"), [0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 0]).unwrap();
         assert_eq!(fx.run(12.0)[0].lead.status, "working");
+    }
+
+    #[test]
+    fn empty_wal_is_not_activity() {
+        // 只读打开 WAL 库时 SQLite 会自己建 0 字节的 -wal：不能因此当成正在工作，也不能把最后活动时间推到现在
+        let fx = Fx::new("emptywal");
+        fx.add("c1", "只读打开留下的空 WAL", 3600.0, "", "", 0, 0);
+        fx.conv_db("c1", true);
+        fs::write(fx.0.join("conversations/c1.db-wal"), b"").unwrap();
+        let g = fx.run(12.0);
+        assert_eq!(g[0].lead.status, "idle");
+        assert!(((g[0].lead.last / 1000) as f64) < now() - 3000.0);
     }
 
     #[test]

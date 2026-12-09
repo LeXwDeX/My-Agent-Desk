@@ -922,7 +922,8 @@ impl Scanner {
                 if status != "working" {
                     events.push(ev(x.last, status));
                 }
-                if status == "working" && lead.status == "idle" {
+                // 同 Claude 档位：任一子 agent 在工作，主会话提升为 working
+                if status == "working" && matches!(lead.status, "idle" | "stopped") {
                     lead.status = "working";
                 }
                 lead.agents.push(Agent {
@@ -939,6 +940,7 @@ impl Scanner {
                     tool: opt(&x.detail.tool),
                 });
             }
+            lead.agents.sort_by(|a, b| (a.status != "working").cmp(&(b.status != "working")).then(b.last.cmp(&a.last)));
             if lead.status == "idle" {
                 lead.status = "done";
             }

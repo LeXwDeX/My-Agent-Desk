@@ -586,8 +586,9 @@ def scan(sources: list[dict], hours: float) -> dict:
                 events.append({**base, "at": a["start"], "kind": "on"})
                 if st != "working":
                     events.append({**base, "at": a["last"], "kind": st})
-                if st == "working" and lead["status"] == "idle":
+                if st == "working" and lead["status"] in ("idle", "stopped"):  # 同 Claude 档位：任一子 agent 在工作，主会话提升为 working
                     lead["status"] = "working"
+            lead["agents"].sort(key=lambda a: (a["status"] != "working", -a["last"]))
             lb = {"src": s["id"], "lid": c["id"], "aid": None, "who": None, "job": "lead", "task": lead["title"]}
             events.append({**lb, "at": lead["start"], "kind": "on"})
             if lead["status"] == "idle":  # Antigravity 没有会话登记，不在运行就当作已完成
