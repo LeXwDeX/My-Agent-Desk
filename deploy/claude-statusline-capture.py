@@ -123,7 +123,12 @@ def install(cfg: Path) -> None:
         write_atomic(cfg / KEPT_NAME, json.dumps(cur, ensure_ascii=False))
         if isinstance(cur, dict) and cur.get("type") == "command" and cur.get("command"):
             chain = str(cur["command"])
-    new = {"type": "command", "command": command_for(chain)}
+    else:  # 原来没有 statusLine：清掉上一次安装残留的备份，免得 uninstall 还原出用户已删掉的旧配置
+        try:
+            (cfg / KEPT_NAME).unlink()
+        except OSError:
+            pass
+    new ={"type": "command", "command": command_for(chain)}
     if isinstance(cur, dict):
         new.update({k: v for k, v in cur.items() if k not in ("type", "command")})
     d["statusLine"] = new

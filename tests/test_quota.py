@@ -68,7 +68,12 @@ class CodexTest(unittest.TestCase):
                 ("sessions/2026/12/09/rollout-2026-12-09T09-00-00-b.jsonl", [
                     json.dumps({"timestamp": "2027-01-15T08:00:00.000Z", "payload": {"type": "message"}}),
                     tc("2027-01-15T08:00:01.000Z", 30, 40, s + 5000, s + 300000),
-                    json.dumps({"timestamp": "2027-01-15T08:00:02.000Z", "payload": {"type": "token_count", "rate_limits": None}})]),
+                    json.dumps({"timestamp": "2027-01-15T08:00:02.000Z", "payload": {"type": "token_count", "rate_limits": None}}),
+                    # 空快照与按模型单列的额度都不能盖掉前面账号级的快照
+                    json.dumps({"timestamp": "2027-01-15T08:00:03.000Z", "payload": {"type": "token_count", "rate_limits": {
+                        "limit_id": "codex", "primary": None, "secondary": None}}}),
+                    json.dumps({"timestamp": "2027-01-15T08:00:04.000Z", "payload": {"type": "token_count", "rate_limits": {
+                        "limit_id": "codex_spark", "primary": {"used_percent": 99, "window_minutes": 300, "resets_at": s + 100}}}})]),
             ):
                 p = d / rel
                 p.parent.mkdir(parents=True, exist_ok=True)

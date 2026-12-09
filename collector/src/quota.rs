@@ -225,6 +225,18 @@ fn read_tail(path: &Path, size: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// 账号级的限额快照（limit_id 缺省或为 codex）且至少有一个窗口。按模型单列的额度（如 limit_id=codex_xxx）
+/// 和 primary/secondary 都为空的快照跳过，免得盖掉更早的有效快照。同 Python 的 _codex_usable。
+fn codex_usable(rl: Option<&Value>) -> bool {
+    let Some(rl) = rl.filter(|r| r.is_object()) else { return false };
+    match rl.get("limit_id") {
+        None | Some(Value::Null) => {}
+        Some(v) if v.as_str() == Some("codex") => {}
+        Some(_) => return false,
+    }
+    ["primary", "secondary"].iter().any(|k| rl.get(*k).is_some_and(Value::is_object))
+}
+
 fn codex_last_limits(path: &Path, size: u64, _prev: Option<(u64, &Option<CodexLimits>)>) -> io::Result<Option<CodexLimits>> {
     // 读不了（坏的 / 未写完的 .zst 等）按“没有快照”缓存到文件变化为止，同 Python；
     // 返回 Err 会让 FileCache 不缓存，每轮重新整份解压并把“跳过文件”计数刷高
@@ -235,7 +247,7 @@ fn codex_last_limits(path: &Path, size: u64, _prev: Option<(u64, &Option<CodexLi
         }
         let Ok(o) = serde_json::from_slice::<Value>(ln) else { continue };
         let Some(p) = o.get("payload").filter(|p| p.is_object()) else { continue };
-        if p.get("type").and_then(Value::as_str) == Some("token_count") && p.get("rate_limits").is_some_and(Value::is_object) {
+        if p.get("type").and_then(Value::as_str) == Some("token_count") && codex_usable(p.get("rate_limits")) {
             if let Some(at) = o.get("timestamp").and_then(Value::as_str).and_then(parse_ts).filter(|a| *a != 0) {
                 return Ok(Some(CodexLimits { at, rl: p["rate_limits"].clone() }));
             }
@@ -554,6 +566,10 @@ mod tests {
             json!({"timestamp": "2027-01-15T08:00:00.000Z", "payload": {"type": "message"}}),
             tc("2027-01-15T08:00:01.000Z", 30.0, 40.0, now_s + 5000, now_s + 300_000),
             json!({"timestamp": "2027-01-15T08:00:02.000Z", "payload": {"type": "token_count", "rate_limits": null}}),
+            // 空快照与按模型单列的额度都不能盖掉前面账号级的快照
+            json!({"timestamp": "2027-01-15T08:00:03.000Z", "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex", "primary": null, "secondary": null}}}),
+            json!({"timestamp": "2027-01-15T08:00:04.000Z", "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex_spark",
+                "primary": {"used_percent": 99.0, "window_minutes": 300, "resets_at": now_s + 100}}}}),
         ]);
         let mut c = FileCache::new();
         let b = codex_quota(&d, NOW, &mut c).unwrap();

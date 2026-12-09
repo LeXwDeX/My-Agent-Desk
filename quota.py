@@ -166,6 +166,17 @@ def _read_tail(path: Path, size: int) -> bytes | None:
         return None
 
 
+def _codex_usable(rl) -> bool:
+    """账号级的限额快照（limit_id 缺省或为 codex）且至少有一个窗口。按模型单列的额度（如 limit_id=codex_xxx）
+    和 primary/secondary 都为空的快照跳过，免得盖掉更早的有效快照。"""
+    if not isinstance(rl, dict):
+        return False
+    lid = rl.get("limit_id")
+    if lid is not None and lid != "codex":
+        return False
+    return any(isinstance(rl.get(k), dict) for k in ("primary", "secondary"))
+
+
 def _codex_last_limits(path: Path) -> dict | None:
     """文件尾部最后一条带 rate_limits 的 token_count 事件：{"at": 毫秒, "rl": {...}}。"""
     try:
@@ -186,7 +197,7 @@ def _codex_last_limits(path: Path) -> dict | None:
         except ValueError:
             continue
         p = o.get("payload") if isinstance(o, dict) else None
-        if isinstance(p, dict) and p.get("type") == "token_count" and isinstance(p.get("rate_limits"), dict):
+        if isinstance(p, dict) and p.get("type") == "token_count" and _codex_usable(p.get("rate_limits")):
             at = parse_iso_ms(o.get("timestamp"))
             if at:
                 out = {"at": at, "rl": p["rate_limits"]}
@@ -275,7 +286,7 @@ def _agy_endpoint(root: Path) -> tuple[int, str] | None:
             continue
         try:
             os.kill(pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, OverflowError):  # pid 超出 pid_t 范围会抛 OverflowError
             continue
         except PermissionError:
             pass
@@ -342,7 +353,7 @@ def agy_quota(root: Path, now_ms: int) -> dict | None:
                 status, body = r.status, r.read(AGY_MAX_BYTES + 1)
             if status == 200 and len(body) <= AGY_MAX_BYTES:  # 与 Rust 一致：只认 200
                 result = agy_parse(json.loads(body), now_ms)
-        except (OSError, ValueError, http.client.HTTPException):  # HTTPException 不是 OSError：漏掉会跳过下面的失败缓存
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):  # 后两者不是 OSError：漏掉会跳过下面的失败缓存
             result = None  # 不打印异常详情，避免把请求头带进日志
     _AGY_CACHE[key] = (time.time() + (AGY_TTL if result else AGY_FAIL_TTL), result)
     return result

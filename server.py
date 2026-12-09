@@ -932,7 +932,8 @@ MAX_WINDOWS = 8
 
 
 def _pct(v):
-    return round(max(0.0, min(float(v), 1000.0)), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
+    # abs 上限：超大整数 float() 会抛 OverflowError，让整份推送被拒
+    return round(max(0.0, min(float(v), 1000.0)), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e15 else None
 
 
 def sanitize_quotas(v) -> list[dict]:
