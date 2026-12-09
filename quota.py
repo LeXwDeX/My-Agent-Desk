@@ -297,6 +297,8 @@ class _Lines:
 
     def __init__(self, fd: int, deadline: float):
         self.fd, self.deadline, self.buf, self.total = fd, deadline, b"", 0
+        self.poll = select.poll()
+        self.poll.register(fd, select.POLLIN)
 
     def next(self) -> bytes:
         while True:
@@ -309,7 +311,7 @@ class _Lines:
             if len(self.buf) > CODEX_LIVE_MAX_LINE:
                 raise OverflowError("line")
             left = self.deadline - time.monotonic()
-            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+            if left <= 0 or not self.poll.poll(int(left * 1000) + 1):  # poll 不受 select 的 FD_SETSIZE（1024）限制
                 raise TimeoutError("timeout")
             chunk = os.read(self.fd, 65536)
             if not chunk:
@@ -336,6 +338,7 @@ def codex_live_query(bin_path: str, home: Path | None = None, timeout: float = C
     """启动 `<codex> app-server`，握手后读一次限额；返回 codex_live_parse 的结果（结构不对为 None）。传输失败抛异常（调用方只记类型名）。
     argv 列表启动、stderr 丢弃、不设置令牌类环境变量；结束时 terminate（必要时 kill）并 wait 回收。"""
     env = dict(os.environ)
+    env.pop("CODEX_HOME", None)  # 默认目录不继承本进程的 CODEX_HOME：实时查询与回退的 rollout 快照必须是同一个档位目录
     if home is not None:
         env["CODEX_HOME"] = str(home)
     p = subprocess.Popen([bin_path, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,

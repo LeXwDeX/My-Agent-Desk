@@ -491,9 +491,11 @@ fn codex_live_query(bin: &Path, home: Option<&Path>, timeout: Duration) -> Resul
     let deadline = Instant::now() + timeout;
     let mut cmd = Command::new(bin);
     cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    if let Some(h) = home {
-        cmd.env("CODEX_HOME", h);
-    }
+    // 默认目录不继承本进程的 CODEX_HOME：实时查询与回退的 rollout 快照必须是同一个档位目录（同一个账号）
+    match home {
+        Some(h) => cmd.env("CODEX_HOME", h),
+        None => cmd.env_remove("CODEX_HOME"),
+    };
     let mut child = Reaper(cmd.spawn().map_err(|_| "Spawn")?);
     let mut stdin = child.0.stdin.take().ok_or("Io")?;
     let out = child.0.stdout.take().ok_or("Io")?;
@@ -996,28 +998,28 @@ mod tests {
 
     // ---------------------------------------------------------------- Codex 实时查询（假 codex，不依赖真实 codex 与网络）
 
-    const FAKE: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
-d = os.path.dirname(os.path.abspath(__file__))
-cfg = json.load(open(os.path.join(d, "cfg.json")))
-with open(os.path.join(d, "log"), "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("CODEX_HOME")}) + "\n")
-with open(os.path.join(d, "pid"), "w") as f:
-    f.write(str(os.getpid()))
-def out(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-for ln in sys.stdin:
-    m = json.loads(ln)
-    if cfg["mode"] == "hang":
-        time.sleep(60)
-    if m.get("method") == "initialize":
-        out({"method": "note/x", "params": {}})
-        out({"id": m["id"], "result": {"userAgent": "fake"}})
-    elif m.get("method") == "account/rateLimits/read":
-        if cfg["mode"] == "garbage":
-            sys.stdout.write("not json\n" + "x" * 300000 + "\n"); sys.stdout.flush(); continue
-        out({"id": m["id"], "result": cfg["result"]})
-        time.sleep(30)
+    // 用 POSIX sh 写：CI 的 rust:alpine 镜像里没有 python3。sleep 用 exec 替换本进程，SIGTERM 直接打到同一个 pid，不留孤儿
+    const FAKE: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+mode=$(cat "$d/mode")
+if [ -n "${CODEX_HOME+x}" ]; then h="\"$CODEX_HOME\""; else h=null; fi
+printf '{"argv": ["%s"], "home": %s}\n' "$*" "$h" >> "$d/log"
+echo $$ > "$d/pid"
+while IFS= read -r ln; do
+  [ "$mode" = hang ] && exec sleep 60
+  id=$(printf '%s\n' "$ln" | sed -n 's/^.*"id":\([0-9][0-9]*\).*$/\1/p')
+  case "$ln" in
+    *'"method":"initialize"'*)
+      echo '{"method":"note/x","params":{}}'
+      echo "{\"id\":$id,\"result\":{\"userAgent\":\"fake\"}}" ;;
+    *'"method":"account/rateLimits/read"'*)
+      if [ "$mode" = garbage ]; then
+        echo 'not json'; head -c 300000 /dev/zero | tr '\0' x; echo; continue
+      fi
+      printf '{"id":%s,"result":%s}\n' "$id" "$(cat "$d/result")"
+      exec sleep 30 ;;
+  esac
+done
 "#;
 
     fn codex_rl() -> Value {
@@ -1038,7 +1040,8 @@ for ln in sys.stdin:
         let p = d.join("codex");
         fs::write(&p, FAKE).unwrap();
         fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        fs::write(d.join("cfg.json"), json!({"mode": mode, "result": result}).to_string()).unwrap();
+        fs::write(d.join("mode"), mode).unwrap();
+        fs::write(d.join("result"), result.to_string()).unwrap();
         p
     }
 

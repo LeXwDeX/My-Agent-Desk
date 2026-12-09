@@ -174,8 +174,9 @@ class LiveTest(unittest.TestCase):
     def test_default_dir_has_no_codex_home(self):
         b = self.fake()
         home = Path(os.path.expanduser("~/.codex"))
-        with mock.patch.dict(os.environ, {"DECK_CODEX_BIN": b}), mock.patch.object(quota, "_codex_rollout_quota", return_value=None):
-            os.environ.pop("CODEX_HOME", None)
+        # 本进程带着别的 CODEX_HOME 也不继承：实时查询与回退的 rollout 必须是同一个档位目录
+        with mock.patch.dict(os.environ, {"DECK_CODEX_BIN": b, "CODEX_HOME": str(self.d / "elsewhere")}), \
+                mock.patch.object(quota, "_codex_rollout_quota", return_value=None):
             quota.codex_quota(home, NOW)  # 默认目录：不设置 CODEX_HOME
             self.join()
         self.assertIsNone(json.loads((self.d / "log").read_text().splitlines()[0])["home"])
