@@ -8,7 +8,7 @@
 从上一次的重置时间顺延到下一个未来时刻；短窗口（如 5 小时，从首次使用起算）和长度未知的窗口没有可信的下一个重置时间。
 两种情况都是 est=True、已用记 0，后者 resets_at 为空，表示“当前没有进行中的窗口”。
 
-- Claude：Claude Code 的 statusline 脚本（deploy/macos/claude-statusline-capture.sh）把 stdin 里的 rate_limits
+- Claude：Claude Code 的 statusline 脚本（deploy/claude-statusline-capture.py）把 stdin 里的 rate_limits
   写到 <配置目录>/agent-deck-rate-limits.json，这里只读该文件。
 - Codex：读 ~/.codex/sessions 里最近的 rollout（*.jsonl）里最后一条 token_count 事件的 rate_limits（免凭据，是上次使用时的快照）。
 - Antigravity：调本机 language server 的 GetUserStatus（只连 127.0.0.1，令牌取自 daemon/hub_*.json，仅在进程内使用，
@@ -229,7 +229,8 @@ def codex_quota(root: Path, now_ms: int) -> dict | None:
         if r and (best is None or r["at"] > best["at"]):
             best = r
     keep = {str(f) for f in files}
-    for k in [k for k in _CODEX_CACHE if k.startswith(str(root)) and k not in keep]:
+    prefix = str(root).rstrip(os.sep) + os.sep  # 带分隔符，免得 ~/.codex 把 ~/.codex-work 的缓存也清掉
+    for k in [k for k in _CODEX_CACHE if k.startswith(prefix) and k not in keep]:
         del _CODEX_CACHE[k]  # 不再被看到的文件从缓存里清掉
     if best is None:
         return None
@@ -349,7 +350,7 @@ def collect(sources: list[dict], now_ms: int | None = None) -> list[dict]:
             q, label = agy_quota(root, now_ms), s.get("label") or "Antigravity"
         elif kind == "codex":
             q, label = codex_quota(root, now_ms), s.get("label") or "Codex"
-        elif kind is None:
+        elif not kind:  # 缺省或空字符串都按 Claude 目录处理（与 scan() 和 deck-push 一致）
             if s["dir"] in seen_dirs:
                 continue
             seen_dirs.add(s["dir"])

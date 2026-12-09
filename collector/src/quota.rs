@@ -109,7 +109,13 @@ pub fn roll_window(resets_ms: Option<i64>, length_s: Option<f64>, now_ms: i64) -
     match length_s {
         Some(l) if l > SHORT_WINDOW_SECS => {
             let step = (l * 1000.0) as i64;
-            (Some(r + ((now_ms - r) / step + 1) * step), true)
+            // 异常大的窗口长度 / 时间戳会溢出 i64：算不出就当没有进行中的窗口
+            let next = now_ms
+                .checked_sub(r)
+                .map(|d| d / step + 1)
+                .and_then(|k| k.checked_mul(step))
+                .and_then(|x| r.checked_add(x));
+            (next, true)
         }
         _ => (None, true),
     }
@@ -273,7 +279,6 @@ fn codex_quota(root: &Path, now_ms: i64, cache: &mut FileCache<Option<CodexLimit
             }
         }
     }
-    cache.sweep(); // 不再被看到的文件从缓存里清掉
     let best = best?;
     let mut wins = codex_windows(&best.rl, now_ms);
     if wins.is_empty() {
@@ -440,6 +445,8 @@ pub fn collect(sources: &[Source], now_ms: i64, st: &mut QuotaState) -> Vec<Quot
             out.push(Quota { id: s.id.clone(), label, plan: b.plan, at: b.at, windows: b.windows });
         }
     }
+    // 所有 codex 档位共用一份缓存：整轮结束后再清掉本轮没看到的文件，避免多个 codex 档位互相清空
+    st.codex.sweep();
     out
 }
 

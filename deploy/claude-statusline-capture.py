@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,18 +87,23 @@ def load_settings(p: Path) -> dict:
 
 
 def save_settings(p: Path, d: dict) -> None:
-    write_atomic(p, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
-    os.chmod(p, 0o644 if p.name == "settings.json" else 0o600)
+    # 跟随符号链接（dotfiles 仓库常把 settings.json 链出去），并保留原文件权限（里面可能有 env 令牌，不放宽成 0644）
+    target = p.resolve() if p.exists() else p
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
+    write_atomic(target, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(target, mode)
 
 
 def command_for(chain: str | None) -> str:
-    base = f"python3 {json.dumps(str(INSTALLED))}"
-    return base + (f" --chain {json.dumps(chain)}" if chain else "")
+    # 用 shell 引号（不是 JSON 引号）：原命令里的 $、反引号、$(...) 不能在外层被提前展开，非 ASCII 字符也要原样保留
+    base = f"python3 {shlex.quote(str(INSTALLED))}"
+    return base + (f" --chain {shlex.quote(chain)}" if chain else "")
 
 
 def install(cfg: Path) -> None:
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(__file__, INSTALLED)
+    if not (INSTALLED.exists() and Path(__file__).resolve() == INSTALLED.resolve()):  # 用已安装的副本执行 install 时不自拷贝
+        shutil.copyfile(__file__, INSTALLED)
     os.chmod(INSTALLED, 0o755)
     sp = cfg / "settings.json"
     d = load_settings(sp)
@@ -105,7 +112,9 @@ def install(cfg: Path) -> None:
         print("已安装，无需重复配置")
         return
     if sp.exists():
-        shutil.copyfile(sp, cfg / "settings.json.bak-agent-deck")
+        bak = cfg / "settings.json.bak-agent-deck"
+        shutil.copyfile(sp, bak)
+        os.chmod(bak, 0o600)  # 备份里同样可能有令牌
     chain = None
     if cur is not None:
         write_atomic(cfg / KEPT_NAME, json.dumps(cur, ensure_ascii=False))
