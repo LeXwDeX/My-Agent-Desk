@@ -3,6 +3,7 @@
 运行：python3 -m unittest discover -s tests
 """
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -37,14 +38,15 @@ class Fixture:
             self.con.execute(edges)
         self.con.commit()
 
-    def add(self, tid, ago, *, created_ago=None, title=None, name=None, preview=None, first=None, cwd="/work/proj-a", model=None,
+    def add(self, tid, ago, *, created_ago=None, name=None, preview=None, first=None, cwd="/work/proj-a", model=None,
             archived=0, att=None, role=None, nick=None, recency_ago=None, no_ms=False):
-        """ago = 最后更新距今秒数；no_ms=True：只写秒级列（旧版 Codex），不写 *_ms 列。"""
+        """ago = 最后更新距今秒数；no_ms=True：只写秒级列（旧版 Codex），不写 *_ms 列。
+        title 列固定写入 LEAK_TITLE（Codex 会把用户第一条消息写进 title），采集结果里不得出现。"""
         created = NOW - (created_ago if created_ago is not None else ago + 600)
         self.con.execute(
             "INSERT INTO threads (id, created_at, updated_at, cwd, title, archived, first_user_message, agent_nickname, agent_role, model, "
             "created_at_ms, updated_at_ms, preview, recency_at_ms, name, attached_thread_parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (tid, int(created), int(NOW - ago), cwd, title, archived, first, nick, role, model,
+            (tid, int(created), int(NOW - ago), cwd, LEAK_TITLE, archived, first, nick, role, model,
              None if no_ms else int(created * 1000), None if no_ms or recency_ago is not None else int((NOW - ago) * 1000),
              preview, None if recency_ago is None else int((NOW - recency_ago) * 1000), name, att),
         )
@@ -59,28 +61,29 @@ class Fixture:
         self._t.cleanup()
 
 
+LEAK_TITLE = "LEAK-TITLE-标记"
 LEAK_PREVIEW = "LEAK-PREVIEW-标记"  # 对话内容列里的标记文本：采集结果里不得出现
 LEAK_FIRST = "LEAK-FIRST-标记"
 
 
 def fill(fx):
     """两端共用的仿真数据（Rust 端 fixture 逐行对应）。"""
-    fx.add("live", 30, created_ago=3600, title="  跑着的\n任务 ", cwd="/work/proj-a", model="gpt-5")
-    fx.add("idle", 3 * H, title="", name=None, preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-b/")  # 没有标题：用项目名，不取对话内容
-    fx.add("named", 2 * H, title=None, name="命名线程", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="")
-    fx.add("both", 100 * 60, title="线程标题", name="线程名", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-c")  # title 优先于 name
-    fx.add("old", 40 * H, title="太旧")
-    fx.add("arch", 60, title="归档的", archived=1)
-    fx.add("p", 600, title="主线程")
-    fx.add("c_edge", 300, title="子一", role="worker", nick="Hume")
-    fx.add("c_att", 360, title="子二", att="p", nick="Hume")
-    fx.add("g", 240, title="孙", role="tester")
-    fx.add("c_arch", 100, title="被归档的子", att="p", archived=1)
-    fx.add("orphan", 200, title="孤儿")
-    fx.add("c_oldparent", 150, title="旧父的子")
-    fx.add("rec", 5 * H, title="recency 兜底", recency_ago=120)  # updated_at_ms 为空，用 recency_at_ms
-    fx.add("evil", 900, title="a\u202eb\u200bc " + "长" * 400)  # 格式字符被去掉，超长截断到 160
-    fx.add("selfp", 700, title="自指父", att="selfp")
+    fx.add("live", 30, created_ago=3600, name="  跑着的\n任务 ", cwd="/work/proj-a", model="gpt-5")
+    fx.add("idle", 3 * H, name=None, preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-b/")  # 没有线程名：用项目名，不取 title / 对话内容
+    fx.add("named", 2 * H, name="命名线程", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="")
+    fx.add("blank", 100 * 60, name="  \n ", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-c")  # name 清洗后为空：项目名
+    fx.add("old", 40 * H, name="太旧")
+    fx.add("arch", 60, name="归档的", archived=1)
+    fx.add("p", 600, name="主线程")
+    fx.add("c_edge", 300, name="子一", role="worker", nick="Hume")
+    fx.add("c_att", 360, name="子二", att="p", nick="Hume")
+    fx.add("g", 240, name="孙", role="tester")
+    fx.add("c_arch", 100, name="被归档的子", att="p", archived=1)
+    fx.add("orphan", 200, name="孤儿")
+    fx.add("c_oldparent", 150, name="旧父的子")
+    fx.add("rec", 5 * H, name="recency 兜底", recency_ago=120)  # updated_at_ms 为空，用 recency_at_ms
+    fx.add("evil", 900, name="a\u202eb\u200bc " + "长" * 400)  # 格式字符被去掉，超长截断到 160
+    fx.add("selfp", 700, name="自指父", att="selfp")
     fx.edge("p", "c_edge")
     fx.edge("c_edge", "g")
     fx.edge("missing", "orphan")
@@ -92,7 +95,7 @@ def shape(groups):
 
 
 EXPECTED = [
-    ("both", "idle", "proj-c", "线程标题", []),
+    ("blank", "idle", "proj-c", "proj-c", []),
     ("c_oldparent", "idle", "proj-a", "旧父的子", []),
     ("evil", "idle", "proj-a", "abc " + "长" * 156, []),
     ("idle", "idle", "proj-b", "proj-b", []),
@@ -157,11 +160,11 @@ class Collect(unittest.TestCase):
     def test_title_never_from_conversation_columns(self):
         fill(self.fx)
         got = self.run_collect()
-        self.assertNotIn("LEAK-", repr(got))  # preview / first_user_message 的内容不出现在任何字段里
+        self.assertNotIn("LEAK-", repr(got))  # title / preview / first_user_message 的内容不出现在任何字段里
         by = {g["id"]: g for g in got}
-        self.assertEqual((by["idle"]["title"], by["idle"]["project"]), ("proj-b", "proj-b"))  # title / name 为空：标题是项目名
-        self.assertEqual(by["named"]["title"], "命名线程")  # name 兜底
-        self.assertEqual(by["both"]["title"], "线程标题")  # title 优先于 name
+        self.assertEqual((by["idle"]["title"], by["idle"]["project"]), ("proj-b", "proj-b"))  # name 为空：标题是项目名
+        self.assertEqual(by["named"]["title"], "命名线程")  # name 有值：用 name
+        self.assertEqual((by["named"]["project"], by["blank"]["title"]), ("codex", "proj-c"))  # cwd 为空项目名是 codex；name 只有空白按没有处理
 
     def test_sql_does_not_touch_conversation_columns(self):
         fill(self.fx)
@@ -180,12 +183,12 @@ class Collect(unittest.TestCase):
             codex._ro = orig
         sql = " ".join(stmts).lower()
         self.assertIn("from threads", sql)
-        self.assertNotIn("preview", sql)
-        self.assertNotIn("first_user_message", sql)
+        for col in ("title", "preview", "first_user_message"):
+            self.assertIsNone(re.search(rf"\b{col}\b", sql), col)  # 词边界：不误伤 thread_title 之类别的列名
 
     def test_live_kept_beyond_horizon(self):
-        self.fx.add("busy", 30, title="窗口比 90 秒还短")
-        self.fx.add("quiet", 3600, title="早就停了")
+        self.fx.add("busy", 30, name="窗口比 90 秒还短")
+        self.fx.add("quiet", 3600, name="早就停了")
         got = codex.collect(self.fx.root, NOW - 10, NOW)  # 窗口 10 秒：30 秒前更新的仍算执行中，保留
         self.assertEqual([(g["id"], g["status"]) for g in got], [("busy", "working")])
 
@@ -242,42 +245,49 @@ class Degraded(unittest.TestCase):
 
     def test_minimal_columns(self):
         def rows(fx):
-            fx.con.execute("INSERT INTO threads VALUES ('a', '只有标题', ?, ?)", (int((NOW - 3600) * 1000), int((NOW - 600) * 1000)))
+            fx.con.execute("INSERT INTO threads VALUES ('a', '只有名字', ?, ?)", (int((NOW - 3600) * 1000), int((NOW - 600) * 1000)))
             fx.con.commit()
-        self.check("CREATE TABLE threads (id TEXT, title TEXT, created_at_ms INTEGER, updated_at_ms INTEGER)", None, rows,
-                   [("a", "idle", "codex", "只有标题", [])])
+        self.check("CREATE TABLE threads (id TEXT, name TEXT, created_at_ms INTEGER, updated_at_ms INTEGER)", None, rows,
+                   [("a", "idle", "codex", "只有名字", [])])
+
+    def test_title_only_schema_gives_project_name(self):
+        def rows(fx):
+            fx.con.execute("INSERT INTO threads VALUES ('a', ?, ?, ?, '/w/proj-x')", (LEAK_TITLE, int((NOW - 3600) * 1000), int((NOW - 600) * 1000)))
+            fx.con.commit()
+        self.check("CREATE TABLE threads (id TEXT, title TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, cwd TEXT)", None, rows,
+                   [("a", "idle", "proj-x", "proj-x", [])])  # 没有 name 列：不退回读 title
 
     def test_seconds_only_columns(self):
         def rows(fx):
             fx.con.execute("INSERT INTO threads VALUES ('a', '旧版', ?, ?, '/w/old-proj')", (int(NOW - 3600), int(NOW - 10)))
             fx.con.commit()
-        self.check("CREATE TABLE threads (id TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT)", None, rows,
+        self.check("CREATE TABLE threads (id TEXT, name TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT)", None, rows,
                    [("a", "working", "old-proj", "旧版", [])])
 
     def test_no_time_columns(self):
         def rows(fx):
             fx.con.execute("INSERT INTO threads VALUES ('a', '没有时间')")
             fx.con.commit()
-        self.check("CREATE TABLE threads (id TEXT, title TEXT)", None, rows, [])
+        self.check("CREATE TABLE threads (id TEXT, name TEXT)", None, rows, [])
 
     def test_no_id_column(self):
-        self.check("CREATE TABLE threads (title TEXT, updated_at_ms INTEGER)", None, lambda fx: None, [])
+        self.check("CREATE TABLE threads (name TEXT, updated_at_ms INTEGER)", None, lambda fx: None, [])
 
     def test_no_edges_table_uses_attached_parent(self):
         def rows(fx):
-            fx.add("p", 700, title="父")
-            fx.add("c", 600, title="子", att="p")
+            fx.add("p", 700, name="父")
+            fx.add("c", 600, name="子", att="p")
         self.check(FULL, None, rows, [("p", "idle", "proj-a", "父", ["c"])])
 
     def test_edges_table_without_expected_columns(self):
         def rows(fx):
-            fx.add("p", 700, title="父")
-            fx.add("c", 600, title="子", att="p")
+            fx.add("p", 700, name="父")
+            fx.add("c", 600, name="子", att="p")
         self.check(FULL, "CREATE TABLE thread_spawn_edges (a TEXT, b TEXT)", rows, [("p", "idle", "proj-a", "父", ["c"])])
 
     def test_non_text_columns_do_not_break(self):
         def rows(fx):
-            fx.con.execute("INSERT INTO threads (id, title, cwd, model, updated_at_ms, created_at_ms) VALUES (1, ?, ?, ?, ?, 'x')",
+            fx.con.execute("INSERT INTO threads (id, name, cwd, model, updated_at_ms, created_at_ms) VALUES (1, ?, ?, ?, ?, 'x')",
                            (b"\xff\xfe-blob", 12345, 1.5, int((NOW - 600) * 1000)))
             fx.con.commit()
         self.check(FULL, None, rows, [("1", "idle", "12345", "\ufffd\ufffd-blob", [])])
@@ -287,9 +297,9 @@ class ScanIntegration(unittest.TestCase):
     def test_scan_adds_codex_source(self):
         fx = Fixture()
         try:
-            fx.add("p", 20, title="主任务")
-            fx.add("s", 15, title="子任务", att="p", role="worker")
-            fx.add("old", 5 * H, title="早完成的")
+            fx.add("p", 20, name="主任务")
+            fx.add("s", 15, name="子任务", att="p", role="worker")
+            fx.add("old", 5 * H, name="早完成的")
             src = {"id": "codex", "label": "Codex", "dir": str(fx.root), "kind": "codex"}
             st = server.scan([src], 12)
             st2 = server.scan([src], 1)  # 窗口 1 小时：早完成的不在

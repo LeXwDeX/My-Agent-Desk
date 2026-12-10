@@ -3,8 +3,8 @@
 //! - `threads` 表：线程标题、工作目录、时间、模型、归档标记、父线程（attached_thread_parent_id）。
 //! - `thread_spawn_edges` 表：父子线程关系（子线程挂到父线程的 agents 下）。
 //!
-//! 只读线程标题（title / name 两列，没有标题时显示项目名）、目录、时间、模型；不读 preview、first_user_message
-//! 等对话内容列，也不解析 rollout 文件。SQLite 全程只读；
+//! 只读线程名（name 列，用户明确设置的；没有就显示项目名）、目录、时间、模型；不读 title（Codex 会把用户第一条消息
+//! 写进去）、preview、first_user_message 等可能含对话原文的列，也不解析 rollout 文件。SQLite 全程只读；
 //! 库不存在、被锁、打不开、表或列与预期不同时返回空列表，不影响其它档位。列名先用 PRAGMA table_info 探测，缺哪列就跳过哪个字段。
 //! 返回值沿用 Antigravity 的 `Group` / `Conv`，scan 对两者走同一段拼装代码。
 
@@ -135,13 +135,12 @@ fn read(db: &Path, horizon: f64, now: f64) -> rusqlite::Result<Vec<Conv>> {
         txt("attached_thread_parent_id"),
         txt("agent_role"),
         txt("agent_nickname"),
-        txt("title"),
         txt("name"),
     ]
     .join(", ");
     let archived = if has("archived") { " AND COALESCE(archived, 0) != 1" } else { "" };
     let floor_ms = (horizon.min(now - LIVE_SECS) * 1000.0) as i64; // 窗口内的，加上最近 LIVE_SECS 内有更新（执行中）的
-    let rows: Vec<[Sql; 10]> = {
+    let rows: Vec<[Sql; 9]> = {
         let mut st = con.prepare(&format!("SELECT {sel} FROM threads WHERE {last_expr} >= ?1{archived} ORDER BY {last_expr} DESC LIMIT ?2"))?;
         let mut q = st.query(rusqlite::params![floor_ms, MAX_ROWS])?;
         let mut out = Vec::new();
@@ -163,15 +162,15 @@ fn read(db: &Path, horizon: f64, now: f64) -> rusqlite::Result<Vec<Conv>> {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut items = Vec::new();
-    for [tid, last, created, cwd, model, att, role, nick, t0, t1] in rows {
+    for [tid, last, created, cwd, model, att, role, nick, name] in rows {
         let tid = text(&tid);
         let Some(last) = int(&last) else { continue };
         if tid.is_empty() || !seen.insert(tid.clone()) {
             continue; // 重复 id 只留第一条
         }
         let project = project_of(&text(&cwd));
-        // 没有标题用项目名，不取对话内容
-        let title = [t0, t1].iter().map(|x| one_line(&text(x), TITLE_MAX)).find(|t| !t.is_empty()).unwrap_or_else(|| project.clone());
+        // 只取用户明确设置的线程名，没有就用项目名，不取对话内容
+        let title = Some(one_line(&text(&name), TITLE_MAX)).filter(|t| !t.is_empty()).unwrap_or_else(|| project.clone());
         let start = int(&created).unwrap_or(last).min(last);
         let parent = match edges.get(&tid).filter(|p| !p.is_empty()) {
             Some(p) => p.clone(),
@@ -242,7 +241,6 @@ mod tests {
     /// 一行线程的可选字段（对应 tests/test_codex.py 的 Fixture.add）
     struct Row {
         created_ago: Option<f64>,
-        title: Option<&'static str>,
         name: Option<&'static str>,
         preview: Option<&'static str>,
         first: Option<&'static str>,
@@ -259,7 +257,6 @@ mod tests {
         fn default() -> Row {
             Row {
                 created_ago: None,
-                title: None,
                 name: None,
                 preview: None,
                 first: None,
@@ -306,7 +303,7 @@ mod tests {
                         created as i64,
                         (n - ago) as i64,
                         r.cwd,
-                        r.title,
+                        LEAK_TITLE,
                         r.archived,
                         r.first,
                         r.nick,
@@ -338,30 +335,31 @@ mod tests {
         }
     }
 
+    const LEAK_TITLE: &str = "LEAK-TITLE-标记"; // title 列固定写入（Codex 会把用户第一条消息写进 title），结果里不得出现
     const LEAK_PREVIEW: &str = "LEAK-PREVIEW-标记";
     const LEAK_FIRST: &str = "LEAK-FIRST-标记";
 
     /// 两端共用的仿真数据（tests/test_codex.py 的 fill 逐行对应）
     fn fill(fx: &Fx) {
         let r = Row::default;
-        fx.add("live", 30.0, Row { created_ago: Some(3600.0), title: Some("  跑着的\n任务 "), cwd: "/work/proj-a", model: Some("gpt-5"), ..r() });
-        // 没有标题：用项目名，不取对话内容（preview / first_user_message 里放标记文本，结果里不得出现）
-        fx.add("idle", 3.0 * H, Row { title: Some(""), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-b/", ..r() });
+        fx.add("live", 30.0, Row { created_ago: Some(3600.0), name: Some("  跑着的\n任务 "), cwd: "/work/proj-a", model: Some("gpt-5"), ..r() });
+        // 没有线程名：用项目名，不取对话内容（title / preview / first_user_message 里放标记文本，结果里不得出现）
+        fx.add("idle", 3.0 * H, Row { name: None, preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-b/", ..r() });
         fx.add("named", 2.0 * H, Row { name: Some("命名线程"), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "", ..r() });
-        fx.add("both", 6000.0, Row { title: Some("线程标题"), name: Some("线程名"), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-c", ..r() }); // title 优先于 name
-        fx.add("old", 40.0 * H, Row { title: Some("太旧"), ..r() });
-        fx.add("arch", 60.0, Row { title: Some("归档的"), archived: 1, ..r() });
-        fx.add("p", 600.0, Row { title: Some("主线程"), ..r() });
-        fx.add("c_edge", 300.0, Row { title: Some("子一"), role: Some("worker"), nick: Some("Hume"), ..r() });
-        fx.add("c_att", 360.0, Row { title: Some("子二"), att: Some("p"), nick: Some("Hume"), ..r() });
-        fx.add("g", 240.0, Row { title: Some("孙"), role: Some("tester"), ..r() });
-        fx.add("c_arch", 100.0, Row { title: Some("被归档的子"), att: Some("p"), archived: 1, ..r() });
-        fx.add("orphan", 200.0, Row { title: Some("孤儿"), ..r() });
-        fx.add("c_oldparent", 150.0, Row { title: Some("旧父的子"), ..r() });
-        fx.add("rec", 5.0 * H, Row { title: Some("recency 兜底"), recency_ago: Some(120.0), ..r() });
+        fx.add("blank", 6000.0, Row { name: Some("  \n "), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-c", ..r() }); // name 清洗后为空：项目名
+        fx.add("old", 40.0 * H, Row { name: Some("太旧"), ..r() });
+        fx.add("arch", 60.0, Row { name: Some("归档的"), archived: 1, ..r() });
+        fx.add("p", 600.0, Row { name: Some("主线程"), ..r() });
+        fx.add("c_edge", 300.0, Row { name: Some("子一"), role: Some("worker"), nick: Some("Hume"), ..r() });
+        fx.add("c_att", 360.0, Row { name: Some("子二"), att: Some("p"), nick: Some("Hume"), ..r() });
+        fx.add("g", 240.0, Row { name: Some("孙"), role: Some("tester"), ..r() });
+        fx.add("c_arch", 100.0, Row { name: Some("被归档的子"), att: Some("p"), archived: 1, ..r() });
+        fx.add("orphan", 200.0, Row { name: Some("孤儿"), ..r() });
+        fx.add("c_oldparent", 150.0, Row { name: Some("旧父的子"), ..r() });
+        fx.add("rec", 5.0 * H, Row { name: Some("recency 兜底"), recency_ago: Some(120.0), ..r() });
         let evil = format!("a\u{202e}b\u{200b}c {}", "长".repeat(400));
-        fx.add("evil", 900.0, Row { title: Some(Box::leak(evil.into_boxed_str())), ..r() });
-        fx.add("selfp", 700.0, Row { title: Some("自指父"), att: Some("selfp"), ..r() });
+        fx.add("evil", 900.0, Row { name: Some(Box::leak(evil.into_boxed_str())), ..r() });
+        fx.add("selfp", 700.0, Row { name: Some("自指父"), att: Some("selfp"), ..r() });
         fx.edge("p", "c_edge");
         fx.edge("c_edge", "g");
         fx.edge("missing", "orphan");
@@ -390,7 +388,7 @@ mod tests {
     fn expected() -> Vec<Shape> {
         let evil = format!("abc {}", "长".repeat(156));
         let mut v = want(&[
-            ("both", "idle", "proj-c", "线程标题", &[]),
+            ("blank", "idle", "proj-c", "proj-c", &[]),
             ("c_oldparent", "idle", "proj-a", "旧父的子", &[]),
             ("idle", "idle", "proj-b", "proj-b", &[]),
             ("live", "working", "proj-a", "跑着的 任务", &[]),
@@ -447,20 +445,20 @@ mod tests {
         fill(&fx);
         let got = fx.run(12.0);
         let all: Vec<&Conv> = got.iter().flat_map(|g| std::iter::once(&g.lead).chain(g.agents.iter())).collect();
-        // preview / first_user_message 的内容不出现在任何字段里
+        // title / preview / first_user_message 的内容不出现在任何字段里
         assert!(all.iter().all(|c| ![&c.id, &c.title, &c.project, &c.agent_name].iter().any(|f| f.contains("LEAK-"))));
         assert!(all.iter().all(|c| !format!("{:?}", c.detail).contains("LEAK-")));
         let by = |id: &str| &got.iter().find(|g| g.lead.id == id).unwrap().lead;
-        assert_eq!((by("idle").title.as_str(), by("idle").project.as_str()), ("proj-b", "proj-b")); // title / name 为空：标题是项目名
-        assert_eq!(by("named").title, "命名线程"); // name 兜底
-        assert_eq!(by("both").title, "线程标题"); // title 优先于 name
+        assert_eq!((by("idle").title.as_str(), by("idle").project.as_str()), ("proj-b", "proj-b")); // name 为空：标题是项目名
+        assert_eq!(by("named").title, "命名线程"); // name 有值：用 name
+        assert_eq!((by("named").project.as_str(), by("blank").title.as_str()), ("codex", "proj-c")); // cwd 为空项目名是 codex；name 只有空白按没有处理
     }
 
     #[test]
     fn live_kept_beyond_horizon() {
         let fx = Fx::new("live", Some(FULL), Some(EDGES));
-        fx.add("busy", 30.0, Row { title: Some("窗口比 90 秒还短"), ..Row::default() });
-        fx.add("quiet", 3600.0, Row { title: Some("早就停了"), ..Row::default() });
+        fx.add("busy", 30.0, Row { name: Some("窗口比 90 秒还短"), ..Row::default() });
+        fx.add("quiet", 3600.0, Row { name: Some("早就停了"), ..Row::default() });
         let got = collect(&fx.root, now() - 10.0, now()); // 窗口 10 秒：30 秒前更新的仍算执行中，保留
         assert_eq!(got.iter().map(|g| (g.lead.id.as_str(), g.lead.status)).collect::<Vec<_>>(), vec![("busy", "working")]);
     }
@@ -513,16 +511,25 @@ mod tests {
         let (n, ms) = (now(), |ago: f64| ((now() - ago) * 1000.0) as i64);
         // 只有少数几列
         degraded(
-            "CREATE TABLE threads (id TEXT, title TEXT, created_at_ms INTEGER, updated_at_ms INTEGER)",
+            "CREATE TABLE threads (id TEXT, name TEXT, created_at_ms INTEGER, updated_at_ms INTEGER)",
             None,
             |fx| {
-                fx.con.execute("INSERT INTO threads VALUES ('a', '只有标题', ?1, ?2)", [ms(3600.0), ms(600.0)]).unwrap();
+                fx.con.execute("INSERT INTO threads VALUES ('a', '只有名字', ?1, ?2)", [ms(3600.0), ms(600.0)]).unwrap();
             },
-            want(&[("a", "idle", "codex", "只有标题", &[])]),
+            want(&[("a", "idle", "codex", "只有名字", &[])]),
+        );
+        // 只有 title 列、没有 name 列：不退回读 title，标题是项目名
+        degraded(
+            "CREATE TABLE threads (id TEXT, title TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, cwd TEXT)",
+            None,
+            |fx| {
+                fx.con.execute("INSERT INTO threads VALUES ('a', ?1, ?2, ?3, '/w/proj-x')", rusqlite::params![LEAK_TITLE, ms(3600.0), ms(600.0)]).unwrap();
+            },
+            want(&[("a", "idle", "proj-x", "proj-x", &[])]),
         );
         // 旧版：只有秒级时间列
         degraded(
-            "CREATE TABLE threads (id TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT)",
+            "CREATE TABLE threads (id TEXT, name TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT)",
             None,
             |fx| {
                 fx.con.execute("INSERT INTO threads VALUES ('a', '旧版', ?1, ?2, '/w/old-proj')", [(n - 3600.0) as i64, (n - 10.0) as i64]).unwrap();
@@ -530,14 +537,14 @@ mod tests {
             want(&[("a", "working", "old-proj", "旧版", &[])]),
         );
         // 没有时间列 / 没有 id 列
-        degraded("CREATE TABLE threads (id TEXT, title TEXT)", None, |fx| {
+        degraded("CREATE TABLE threads (id TEXT, name TEXT)", None, |fx| {
             fx.con.execute("INSERT INTO threads VALUES ('a', '没有时间')", []).unwrap();
         }, Vec::new());
-        degraded("CREATE TABLE threads (title TEXT, updated_at_ms INTEGER)", None, |_| {}, Vec::new());
+        degraded("CREATE TABLE threads (name TEXT, updated_at_ms INTEGER)", None, |_| {}, Vec::new());
         // 没有 edges 表 / edges 表缺列：只按 attached_thread_parent_id 挂子线程
         let pc = |fx: &Fx| {
-            fx.add("p", 700.0, Row { title: Some("父"), ..Row::default() });
-            fx.add("c", 600.0, Row { title: Some("子"), att: Some("p"), ..Row::default() });
+            fx.add("p", 700.0, Row { name: Some("父"), ..Row::default() });
+            fx.add("c", 600.0, Row { name: Some("子"), att: Some("p"), ..Row::default() });
         };
         degraded(FULL, None, pc, want(&[("p", "idle", "proj-a", "父", &["c"])]));
         degraded(FULL, Some("CREATE TABLE thread_spawn_edges (a TEXT, b TEXT)"), pc, want(&[("p", "idle", "proj-a", "父", &["c"])]));
@@ -548,7 +555,7 @@ mod tests {
             |fx| {
                 fx.con
                     .execute(
-                        "INSERT INTO threads (id, title, cwd, model, updated_at_ms, created_at_ms) VALUES (1, ?1, ?2, ?3, ?4, 'x')",
+                        "INSERT INTO threads (id, name, cwd, model, updated_at_ms, created_at_ms) VALUES (1, ?1, ?2, ?3, ?4, 'x')",
                         rusqlite::params![b"\xff\xfe-blob".to_vec(), 12345, 1.5, ms(600.0)],
                     )
                     .unwrap();

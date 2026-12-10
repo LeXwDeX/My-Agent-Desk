@@ -1,7 +1,7 @@
 """Codex 数据采集：只读 <Codex 根目录>/state_5.sqlite 的 threads 表（以及 thread_spawn_edges 表的父子关系）。
 
-只读线程标题（title / name 两列，没有标题时显示项目名）、工作目录、时间、模型与父子关系；
-不读 preview、first_user_message 等对话内容列，也不解析 rollout 文件。
+只读线程名（name 列，用户明确设置的；没有就显示项目名）、工作目录、时间、模型与父子关系；
+不读 title（Codex 会把用户第一条消息写进去）、preview、first_user_message 等可能含对话原文的列，也不解析 rollout 文件。
 Codex 根目录默认 ~/.codex，环境变量 CODEX_HOME 设置后代替默认值；档位配置里显式写了别的 dir 则以档位为准。
 
 全程只读（SQLite mode=ro）。库不存在、被锁、打不开、表或列与预期不同（Codex 版本不同）时返回空列表，
@@ -106,7 +106,7 @@ def _read(db: Path, horizon: float, now: float) -> list[dict]:
         txt = lambda c: f"substr({c}, 1, {TEXT_PREFIX})" if has(c) else "NULL"  # noqa: E731
         sel = ", ".join([
             "id", last_expr, created_expr, txt("cwd"), txt("model"), txt("attached_thread_parent_id"),
-            txt("agent_role"), txt("agent_nickname"), txt("title"), txt("name"),
+            txt("agent_role"), txt("agent_nickname"), txt("name"),
         ])
         where = f"{last_expr} >= ?" + (" AND COALESCE(archived, 0) != 1" if has("archived") else "")
         floor_ms = int(min(horizon, now - LIVE_SECS) * 1000)  # 窗口内的，加上最近 LIVE_SECS 内有更新（执行中）的
@@ -122,12 +122,12 @@ def _read(db: Path, horizon: float, now: float) -> list[dict]:
         con.close()
 
     items: dict[str, dict] = {}
-    for tid, last, created, cwd, model, att, role, nick, *titles in rows:
+    for tid, last, created, cwd, model, att, role, nick, name in rows:
         tid, last = _str(tid), _int(last)
         if not tid or last is None or tid in items:  # 重复 id 只留第一条（同 Rust 端）
             continue
         project = project_of(cwd)
-        title = next((t for t in (one_line(x, TITLE_MAX) for x in titles) if t), "") or project  # 没有标题用项目名，不取对话内容
+        title = one_line(name, TITLE_MAX) or project  # 只取用户明确设置的线程名，没有就用项目名，不取对话内容
         start = _int(created)
         parent = edges.get(tid) or _str(att).strip()
         items[tid] = {
