@@ -59,7 +59,7 @@ def capture(raw: str, cfg: Path) -> None:
     if not isinstance(rl, dict) or not rl:
         return
     # 只留已知的限额窗口，丢掉其它字段
-    keep = {k: rl[k] for k in ("five_hour", "seven_day", "spend_limit") if isinstance(rl.get(k), dict)}
+    keep = {k: rl[k] for k in ("five_hour", "seven_day", "seven_day_fable", "spend_limit") if isinstance(rl.get(k), dict)}
     if keep:
         write_atomic(cfg / OUT_NAME, json.dumps({"at": int(time.time() * 1000), "rate_limits": keep}, ensure_ascii=False))
 

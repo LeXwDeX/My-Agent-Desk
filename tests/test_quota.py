@@ -52,6 +52,12 @@ class ClaudeTest(unittest.TestCase):
             self.assertEqual([(w["used"], w["est"]) for w in q["windows"][:1]], [(23.46, False)])
             w7 = q["windows"][1]
             self.assertTrue(w7["est"] and w7["used"] is None and w7["resets_at"] > NOW)
+            # 订阅按模型单列的周额度（Fable）：紧跟在 7 天之后，窗口长度同为 7 天
+            f["rate_limits"]["seven_day_fable"] = {"used_percentage": 18, "resets_at": (NOW + DAY) // 1000}
+            (d / quota.CLAUDE_FILE).write_text(json.dumps(f))
+            wf = quota.claude_quota(d, NOW)["windows"]
+            self.assertEqual([w["key"] for w in wf], ["five_hour", "seven_day", "seven_day_fable"])
+            self.assertEqual((wf[2]["label"], wf[2]["used"], wf[2]["est"]), ("7 天 · Fable", 18.0, False))
             (d / quota.CLAUDE_FILE).write_text("坏的")
             self.assertIsNone(quota.claude_quota(d, NOW))
             (d / quota.CLAUDE_FILE).write_text(json.dumps({"at": NOW, "rate_limits": {}}))

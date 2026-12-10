@@ -169,7 +169,7 @@ fn claude_quota(cfg: &Path, now_ms: i64) -> Option<Body> {
     let rl = raw.get("rate_limits")?.as_object()?;
     let at = raw.get("at").filter(|v| v.is_number())?.as_f64()? as i64;
     let mut wins = Vec::new();
-    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "7 天", 7.0 * 86400.0)] {
+    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "7 天", 7.0 * 86400.0), ("seven_day_fable", "7 天 · Fable", 7.0 * 86400.0)] {
         if let Some(w) = rl.get(key).filter(|w| w.is_object()) {
             wins.push(make_window(key, label, pct(w.get("used_percentage")), secs_to_ms(w.get("resets_at")), Some(length), now_ms));
         }
@@ -806,6 +806,16 @@ mod tests {
         assert_eq!(b.windows.len(), 2);
         assert_eq!((b.windows[0].used, b.windows[0].est), (Some(23.46), false));
         assert!(b.windows[1].est && b.windows[1].resets_at.unwrap() > NOW && b.windows[1].used.is_none());
+        // 订阅按模型单列的周额度（Fable）：紧跟在 7 天之后
+        let f2 = json!({"at": at, "rate_limits": {
+            "seven_day": {"used_percentage": 88, "resets_at": (NOW + 86_400_000) / 1000},
+            "seven_day_fable": {"used_percentage": 18, "resets_at": (NOW + 86_400_000) / 1000}}});
+        fs::write(d.join(CLAUDE_FILE), f2.to_string()).unwrap();
+        let b2 = claude_quota(&d, NOW).unwrap();
+        let keys: Vec<&str> = b2.windows.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["seven_day", "seven_day_fable"]);
+        assert_eq!((b2.windows[1].label.as_str(), b2.windows[1].used, b2.windows[1].est), ("7 天 · Fable", Some(18.0), false));
+        fs::write(d.join(CLAUDE_FILE), f.to_string()).unwrap();
         assert!(claude_quota(&d.join("nope"), NOW).is_none());
         fs::write(d.join(CLAUDE_FILE), "坏的").unwrap();
         assert!(claude_quota(&d, NOW).is_none());
