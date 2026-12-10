@@ -37,6 +37,25 @@ class ConvertTest(unittest.TestCase):
                     {"status": "ok", "windows": [{"label": "Weekly · all models", "percentUsed": True}]},
                     {"status": "ok", "windows": [{"label": "Weekly · all models", "percentUsed": float("nan")}]}):
             self.assertIsNone(uw.convert(bad))
+        self.assertIsNone(uw.convert({"status": "ok", "windows": 5}))            # windows 不是数组：不抛错
+        huge = uw.convert({"status": "ok", "windows": [{"label": "Weekly · all models", "percentUsed": 10 ** 400}]}, 1)
+        self.assertEqual(huge["rate_limits"]["seven_day"], {"used_percentage": 1000.0})   # 超大整数先夹再转 float
+
+    def test_single_weekly_is_seven_day(self):
+        o = uw.convert({"status": "ok", "windows": [{"label": "Weekly", "percentUsed": 40}]}, 1)
+        self.assertEqual(o["rate_limits"], {"seven_day": {"used_percentage": 40.0}})
+
+    def test_already_full_edges(self):
+        now = 1000
+        new = {"rate_limits": {"seven_day": {"used_percentage": 100.0, "resets_at": 2000}}}
+        same = {"rate_limits": {"seven_day": {"used_percentage": 100, "resets_at": 2000}}}
+        self.assertTrue(uw.already_full(same, new, now))
+        self.assertFalse(uw.already_full(same, new, 2000))                         # 重置时间已到
+        self.assertFalse(uw.already_full(None, new, now))
+        self.assertFalse(uw.already_full({"rate_limits": {"seven_day": {"used_percentage": float("nan"), "resets_at": 2000}}}, new, now))
+        self.assertFalse(uw.already_full({"rate_limits": {**same["rate_limits"], "seven_day_fable": {"used_percentage": 100}}}, new, now))
+        no_reset = {"rate_limits": {"seven_day": {"used_percentage": 100.0}}}
+        self.assertFalse(uw.already_full(no_reset, no_reset, now))                  # 没有重置时间：照常写
 
 
 class CliTest(unittest.TestCase):

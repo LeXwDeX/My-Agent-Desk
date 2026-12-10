@@ -9,7 +9,8 @@
 两种情况都是 est=True、已用为 None（过期后不知道真实用量），后者 resets_at 为空，表示“没有可信的重置时间”。
 
 - Claude：Claude Code 的 statusline 脚本（deploy/claude-statusline-capture.py）把 stdin 里的 rate_limits
-  写到 <配置目录>/agent-deck-rate-limits.json，这里只读该文件。
+  写到 <配置目录>/agent-deck-rate-limits.json；Claude App（桌面应用）不执行 statusLine，由定时任务经
+  deploy/claude-usage-write.py 写同一个文件。这里只读该文件。
 - Codex：优先让本机 `codex app-server` 查询账号的限额（实时；只用 Codex 自己的登录态，这里不读取也不保存任何令牌，
   只取限额数字）；找不到 codex、查询失败或结果超过 5 分钟时，回退到 ~/.codex/sessions 里最近 rollout 里最后一条
   token_count 事件的 rate_limits（免凭据，是上次使用时的快照）。实时查询在后台线程里刷新，采集函数只读缓存。

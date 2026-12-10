@@ -351,7 +351,9 @@ function quotaHtml(list, now){                                          // 外�
   if(!Array.isArray(list)) return "";
   return list.map((q,i)=>{
     if(!q||typeof q!=="object") return "";
-    const age=quotaAge(q.at, now), wins=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(quotaGrp(q)===2&&w&&w.key==="five_hour")).map(w=>quotaWin(w, now));   // Claude 只显示 7 天，不显示 5 小时
+    const cl=quotaGrp(q)===2, src=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(cl&&w&&w.key==="five_hour"));   // Claude 只显示 7 天，不显示 5 小时
+    const wins=(cl&&!src.length?[{key:"seven_day", label:"7 天", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
+    const age=quotaAge(q.at, now);
     return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
       <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>
       ${quotaGrp(q)===2&&wins.length===1?`<div class="qw sp" aria-hidden="true"><span class="qn">天</span><span class="qbar"></span><span class="qt"><b>剩</b></span></div>`:""}${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}

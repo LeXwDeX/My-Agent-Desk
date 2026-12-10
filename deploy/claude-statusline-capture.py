@@ -4,7 +4,7 @@
 三种用法：
   claude-statusline-capture.py                    作为 statusLine 命令运行：读 stdin，写 <配置目录>/agent-deck-rate-limits.json
   claude-statusline-capture.py --chain "<命令>"   同上，再把原来的 statusLine 命令（同一份 stdin）的输出原样打印出来
-  claude-statusline-capture.py install [配置目录]    把本脚本复制到固定位置，并在 settings.json 里配置 statusLine
+  claude-statusline-capture.py install [配置目录]    把本脚本（连同 claude-usage-write.py）复制到固定位置，并在 settings.json 里配置 statusLine
                                                   （已有 statusLine 时用 --chain 包起来，原命令保留）
   claude-statusline-capture.py uninstall [配置目录]  还原原来的 statusLine（没有就删掉这一项）
 
@@ -28,6 +28,7 @@ OUT_NAME = "agent-deck-rate-limits.json"
 INSTALL_DIR = Path.home() / "Library" / "Application Support" / "agent-deck" if sys.platform == "darwin" else Path.home() / ".local" / "share" / "agent-deck"
 INSTALLED = INSTALL_DIR / "claude-statusline-capture.py"
 MARK = "claude-statusline-capture.py"
+USAGE_WRITE = "claude-usage-write.py"
 KEPT_NAME = "agent-deck-prev-statusline.json"  # 备份原 statusLine（放在配置目录里的单独文件，不往 settings.json 塞自定义键）
 
 
@@ -108,6 +109,10 @@ def install(cfg: Path) -> None:
     if not (INSTALLED.exists() and Path(__file__).resolve() == INSTALLED.resolve()):  # 用已安装的副本执行 install 时不自拷贝
         shutil.copyfile(__file__, INSTALLED)
     os.chmod(INSTALLED, 0o755)
+    uw = Path(__file__).resolve().parent / USAGE_WRITE  # Claude App 定时任务用的写入脚本，放到同一固定位置
+    if uw.is_file() and uw != (INSTALL_DIR / USAGE_WRITE).resolve():
+        shutil.copyfile(uw, INSTALL_DIR / USAGE_WRITE)
+        os.chmod(INSTALL_DIR / USAGE_WRITE, 0o755)
     sp = cfg / "settings.json"
     d = load_settings(sp)
     cur = d.get("statusLine")

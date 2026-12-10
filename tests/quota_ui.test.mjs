@@ -121,6 +121,11 @@ for (const file of ["index.html", "classic.html"]) {
     const cx = quotaHtml([{ id: "codex", label: "Codex", at: NOW, windows: wins }], NOW);
     assert.match(cx, /5 小时/);
     assert.match(cx, /7 天/);
+    // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，加上占位行，仍是两行高
+    const only5 = quotaHtml([{ id: "app", label: "Claude", at: NOW, windows: wins.slice(0, 1) }], NOW);
+    assert.doesNotMatch(only5, /5 小时/);
+    assert.match(only5, /7 天<\/span>.*剩余 —<\/b> · 无最新数据/s);
+    assert.equal((only5.match(/class="qw /g) || []).length, 2);
   });
 
   test(file + "：没有 Claude 数据时补一张“无最新数据”的 Claude 占位卡（单行 7 天）", () => {

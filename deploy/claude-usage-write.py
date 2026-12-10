@@ -6,7 +6,7 @@ stdin 是应用内用量查询（get_usage）的 JSON，取其中的 plan：
   {"plan": {"status": "ok", "plan": "Ultra",
             "windows": [{"label": "Weekly · all models", "percentUsed": 88, "resetsAt": "2026-12-13T12:59:59.897Z"}, ...]}}
 也接受直接传 plan 那一层。写出 <配置目录>/agent-deck-rate-limits.json（格式同 claude-statusline-capture.py）：
-  Weekly · all models → seven_day；Weekly · Fable → seven_day_fable；5 小时 / Session 窗口 → five_hour；其它窗口忽略。
+  Weekly · all models（或不分模型的单行 Weekly）→ seven_day；Weekly · Fable → seven_day_fable；5 小时 / Session 窗口 → five_hour；其它窗口忽略。
 已经 100% 就不再写：所有窗口都满了、且文件里已经记着同样的满额与重置时间（重置时间还没到）时，不再重写
 （用量在重置前不会再变；定时任务本身也会占用额度，满了就别再折腾）；重置时间一过照常写。
 status 不是 ok 或没有可识别的窗口时什么也不写（保留上一次的文件，页面会把它标成“x 分钟前的数据”）。
@@ -30,7 +30,8 @@ def window_key(label: str) -> str | None:
     if "5-hour" in s or "5 hour" in s or "session" in s or "5 小时" in s:
         return "five_hour"
     if "weekly" in s or "7 天" in s or "7-day" in s:
-        if "all models" in s or "全部" in s:
+        # 不按模型拆分的套餐只有一行 “Weekly”（没有 · 后缀），同样是总的周额度
+        if "all models" in s or "全部" in s or s.strip() in ("weekly", "7 天", "7-day"):
             return "seven_day"
         if "fable" in s:
             return "seven_day_fable"
@@ -42,17 +43,18 @@ def convert(usage, now_ms: int | None = None) -> dict | None:
     if not isinstance(plan, dict) or plan.get("status") != "ok":
         return None
     rl: dict[str, dict] = {}
-    for w in plan.get("windows") or []:
+    windows = plan.get("windows")
+    for w in windows if isinstance(windows, list) else []:
         if not isinstance(w, dict) or not isinstance(w.get("label"), str):
             continue
         key = window_key(w["label"])
         pct = w.get("percentUsed")
         if key is None or key in rl or isinstance(pct, bool) or not isinstance(pct, (int, float)) or pct != pct:
             continue
-        item: dict = {"used_percentage": max(0, min(float(pct), 1000))}
+        item: dict = {"used_percentage": float(max(0, min(pct, 1000)))}   # 先夹再转 float：超大整数直接 float() 会溢出
         try:
             item["resets_at"] = int(datetime.fromisoformat(str(w.get("resetsAt")).replace("Z", "+00:00")).timestamp())
-        except ValueError:
+        except (ValueError, OverflowError, OSError):   # 不带时区的极端年份 timestamp() 可能溢出
             pass
         rl[key] = item
     if not rl:
@@ -72,7 +74,7 @@ def already_full(old, new: dict, now_s: float) -> bool:
         o = orl.get(k)
         if w["used_percentage"] < 100 or not isinstance(o, dict) or not isinstance(o.get("used_percentage"), (int, float)):
             return False
-        if o["used_percentage"] < 100 or o.get("resets_at") != w.get("resets_at") or not (w.get("resets_at") or 0) > now_s:
+        if not o["used_percentage"] >= 100 or o.get("resets_at") != w.get("resets_at") or not (w.get("resets_at") or 0) > now_s:
             return False
     return True
 

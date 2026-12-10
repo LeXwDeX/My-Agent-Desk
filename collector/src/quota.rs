@@ -1,6 +1,7 @@
 //! 订阅用量采集：与仓库根目录的 quota.py 同口径（字段、顺延规则、缓存策略都对齐）。
 //!
-//! - Claude：statusline 脚本（deploy/claude-statusline-capture.py）写在 `<配置目录>/agent-deck-rate-limits.json` 的 rate_limits。
+//! - Claude：statusline 脚本（deploy/claude-statusline-capture.py）写在 `<配置目录>/agent-deck-rate-limits.json` 的 rate_limits；
+//!   Claude App 不执行 statusLine，由定时任务经 deploy/claude-usage-write.py 写同一个文件。
 //! - Codex：优先让本机 `codex app-server` 查询账号的限额（实时；只用 Codex 自己的登录态，这里不读取也不保存任何令牌，只取限额数字）；
 //!   找不到 codex、查询失败或结果超过 5 分钟时，回退到 `~/.codex` 里最近 rollout（`.jsonl` 或完工后的 `.jsonl.zst`）
 //!   最后一条 token_count 事件的 rate_limits。实时查询在后台线程里刷新，采集函数只读缓存（`--once` 例外：等一次刷新完成）。
