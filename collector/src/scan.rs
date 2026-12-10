@@ -17,6 +17,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::antigravity::{self, Detail};
+use crate::codex;
 use crate::timefmt::iso_ms;
 
 type Obj = Map<String, Value>;
@@ -588,8 +589,15 @@ pub struct Source {
     pub entry: Value, // null = 不过滤；"x" = 等于；"!x" = 不等于
     /// 设置后该档位下 lead 与 agents 的 model 一律替换为此值；默认档位都不设，显示调用时用的模型名（requestedModel）
     pub model_label: Option<String>,
-    /// 档位类型：None = Claude Code 目录结构；Some("antigravity") = Antigravity 数据目录（SQLite）
+    /// 档位类型：None = Claude Code 目录结构；Some("antigravity") = Antigravity 数据目录（SQLite）；Some("codex") = Codex 状态库（SQLite）
     pub kind: Option<String>,
+}
+
+impl Source {
+    /// 读私有 SQLite 的档位（Antigravity / Codex），不按 Claude 的目录结构扫描
+    fn is_db(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("antigravity" | "codex"))
+    }
 }
 
 pub fn default_sources() -> Vec<Source> {
@@ -607,6 +615,7 @@ pub fn default_sources() -> Vec<Source> {
         mk("ds", "claude-ds", "~/.claude-deepseek", None, None),
         mk("qwen", "claude-qwen", "~/.claude-qwen", None, None),
         Source { kind: Some("antigravity".into()), ..mk("agy", "Antigravity", "~/.gemini/antigravity", None, None) },
+        Source { kind: Some("codex".into()), ..mk("codex", "Codex", codex::DEFAULT_DIR, None, None) },
     ]
 }
 
@@ -866,8 +875,8 @@ impl Scanner {
         out
     }
 
-    /// Antigravity 档位：口径同 server.py 里的 antigravity 分支。没有进程登记，不在运行的会话一律算已完成。
-    fn scan_antigravity(&mut self, s: &Source, horizon: f64, leads: &mut Vec<Lead>, events: &mut Vec<Event>, src_stats: &mut Vec<SrcStat>) {
+    /// Antigravity / Codex 档位：口径同 server.py 里 DB_KINDS 对应的分支。没有进程登记，不在运行的会话一律算已完成。
+    fn scan_db_source(&mut self, s: &Source, horizon: f64, leads: &mut Vec<Lead>, events: &mut Vec<Event>, src_stats: &mut Vec<SrcStat>) {
         let st = SrcStat { id: s.id.clone(), label: s.label.clone(), dir: s.dir.clone(), online: 0, working: 0, sessions: 0, agents: 0 };
         match src_stats.iter_mut().find(|x| x.id == s.id) {
             Some(x) => *x = st,
@@ -876,7 +885,11 @@ impl Scanner {
         let fixed_model = s.model_label.as_ref().map(|m| Value::String(m.clone()));
         let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::String);
         let redact = self.conf.redact;
-        let groups = antigravity::collect(&expand_user(&s.dir), horizon, now_f(), &mut self.agy_cache);
+        let groups = if s.kind.as_deref() == Some("codex") {
+            codex::collect(&codex::root_of(&s.dir, std::env::var("CODEX_HOME").ok().as_deref()), horizon, now_f())
+        } else {
+            antigravity::collect(&expand_user(&s.dir), horizon, now_f(), &mut self.agy_cache)
+        };
         for g in groups {
             let c = g.lead;
             let title = if c.title.is_empty() { c.project.clone() } else { c.title.clone() };
@@ -983,7 +996,7 @@ impl Scanner {
 
         // 按 dir 原样分组，保持首次出现顺序
         let mut by_dir: Vec<(String, Vec<&Source>)> = Vec::new();
-        for s in sources.iter().filter(|s| s.kind.as_deref() != Some("antigravity")) {
+        for s in sources.iter().filter(|s| !s.is_db()) {
             match by_dir.iter_mut().find(|(d, _)| *d == s.dir) {
                 Some((_, v)) => v.push(s),
                 None => by_dir.push((s.dir.clone(), vec![s])),
@@ -1199,8 +1212,8 @@ impl Scanner {
         }
         self.sess_cache.sweep();
         self.sub_cache.sweep();
-        for s in sources.iter().filter(|s| s.kind.as_deref() == Some("antigravity")) {
-            self.scan_antigravity(s, horizon, &mut leads, &mut events, &mut src_stats);
+        for s in sources.iter().filter(|s| s.is_db()) {
+            self.scan_db_source(s, horizon, &mut leads, &mut events, &mut src_stats);
         }
         self.agy_cache.sweep();
 
@@ -1282,6 +1295,51 @@ mod tests {
         let mut got: Vec<String> = sc.archived_ids().into_iter().collect();
         got.sort();
         assert_eq!(got, vec!["s0", "s1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn codex_source_counts_and_statuses() {
+        // 口径同 tests/test_codex.py 的 test_scan_adds_codex_source：执行中的算 working，不在运行的算 done，子线程计入 agents
+        let root = std::env::temp_dir().join(format!("deck-push-test-{}-codex-scan", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let con = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        con.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, archived INTEGER, agent_role TEXT, \
+             created_at_ms INTEGER, updated_at_ms INTEGER, attached_thread_parent_id TEXT)",
+        )
+        .unwrap();
+        let ms = |ago: f64| ((now_f() - ago) * 1000.0) as i64;
+        for (id, title, ago, att, role) in [("p", "主任务", 20.0, None, None), ("s", "子任务", 15.0, Some("p"), Some("worker")), ("old", "早完成的", 18000.0, None, None)] {
+            con.execute(
+                "INSERT INTO threads VALUES (?1, '/work/proj-a', ?2, 0, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, title, role, ms(ago + 600.0), ms(ago), att],
+            )
+            .unwrap();
+        }
+        drop(con);
+        let conf = Config { pid_check: false, registry_ttl: 0.0, host: String::new(), redact: false, app_sessions: None };
+        let mut sc = Scanner::new(conf);
+        let src = Source {
+            kind: Some("codex".into()),
+            id: "codex".into(),
+            label: Value::String("Codex".into()),
+            dir: root.to_string_lossy().into_owned(),
+            entry: Value::Null,
+            model_label: None,
+        };
+        let st = sc.scan(std::slice::from_ref(&src), 12.0);
+        let s = &st.sources[0];
+        assert_eq!((s.id.as_str(), s.sessions, s.agents, s.working, s.online), ("codex", 2, 1, 1, 1));
+        let status = |id: &str| st.leads.iter().find(|l| l.id == id).unwrap().status;
+        assert_eq!((status("p"), status("old")), ("working", "done"));
+        assert_eq!(st.leads.iter().find(|l| l.id == "p").unwrap().agents[0].typ, Value::String("worker".into()));
+        assert!(st.events.iter().any(|e| e.kind == "done" && e.lid == "old"));
+        assert!(st.events.iter().any(|e| e.kind == "on" && e.aid.as_deref() == Some("s")));
+        assert_eq!(sc.scan(std::slice::from_ref(&src), 1.0).sources[0].sessions, 1); // 窗口 1 小时：早完成的不在
+        // 默认档位里有 codex
+        assert!(default_sources().iter().any(|d| d.id == "codex" && d.kind.as_deref() == Some("codex") && d.dir == "~/.codex"));
         fs::remove_dir_all(&root).unwrap();
     }
 

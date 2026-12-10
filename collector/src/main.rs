@@ -4,6 +4,7 @@
 //! POST 到 `<hub>/api/ingest`。`--once` 只扫描一次并把 state 打印到 stdout。
 
 mod antigravity;
+mod codex;
 #[macro_use]
 mod logging;
 mod scan;

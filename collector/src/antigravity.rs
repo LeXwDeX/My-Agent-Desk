@@ -283,7 +283,7 @@ fn squash(s: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-fn open_ro(p: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_ro(p: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     c.busy_timeout(std::time::Duration::from_secs(1))?;
     Ok(c)
