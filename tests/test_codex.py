@@ -320,6 +320,20 @@ class ScanIntegration(unittest.TestCase):
             server.DB_KINDS["codex"] = orig
         self.assertEqual([(s["id"], s["sessions"]) for s in st["sources"]], [("codex", 0)])
 
+    def test_non_string_kind_is_claude_source_and_does_not_break_scan(self):
+        # kind 写成列表 / 对象（不可哈希）时按普通 Claude 档位处理；改回 `s.get("kind") in DB_KINDS` 会抛 TypeError
+        with tempfile.TemporaryDirectory() as d:
+            srcs = [
+                {"id": "lst", "label": "list kind", "dir": d, "kind": ["codex"], "entry": None},
+                {"id": "obj", "label": "obj kind", "dir": d, "kind": {"k": "codex"}, "entry": None},
+            ]
+            st = server.scan(srcs, 12)
+        self.assertEqual(sorted(s["id"] for s in st["sources"]), ["lst", "obj"])
+        self.assertIsNone(server.db_kind({"kind": ["codex"]}))
+        self.assertIsNone(server.db_kind({"kind": {"k": "codex"}}))
+        self.assertIsNone(server.db_kind({}))
+        self.assertEqual(server.db_kind({"kind": "codex"}), "codex")
+
     def test_default_sources_include_codex(self):
         (s,) = [x for x in server.DEFAULT_SOURCES if x["id"] == "codex"]
         self.assertEqual((s["label"], s["dir"], s["kind"]), ("Codex", "~/.codex", "codex"))
