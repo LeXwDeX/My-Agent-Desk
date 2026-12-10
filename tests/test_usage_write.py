@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,10 +13,12 @@ spec = importlib.util.spec_from_file_location("usage_write", SCRIPT)
 uw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(uw)
 
+RESET_S = int(time.time()) + 3 * 86400 + 6 * 3600                                   # 重置点取相对当前时间的未来，不随日期过期
+RESET_ISO = time.strftime("%Y-%m-%dT%H:%M:%S.897Z", time.gmtime(RESET_S))           # 与应用返回同形：毫秒 + Z
 USAGE = {"plan": {"status": "ok", "plan": "Ultra", "windows": [
-    {"label": "Weekly · all models", "percentUsed": 88, "resetsAt": "2026-12-13T12:59:59.897Z", "resetsIn": "3d 6h"},
-    {"label": "Weekly · Fable", "percentUsed": 18, "resetsAt": "2026-12-13T12:59:59.897Z"},
-    {"label": "Weekly · Sonnet", "percentUsed": 5, "resetsAt": "2026-12-13T12:59:59.897Z"}],
+    {"label": "Weekly · all models", "percentUsed": 88, "resetsAt": RESET_ISO, "resetsIn": "3d 6h"},
+    {"label": "Weekly · Fable", "percentUsed": 18, "resetsAt": RESET_ISO},
+    {"label": "Weekly · Sonnet", "percentUsed": 5, "resetsAt": RESET_ISO}],
     "extraUsage": {"enabled": True, "spent": "0.00"}}, "context": {"percentUsed": 34}}
 
 
@@ -25,7 +28,7 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(o["at"], 123)
         self.assertEqual(o["plan"], "Ultra")
         self.assertEqual(sorted(o["rate_limits"]), ["seven_day", "seven_day_fable"])   # 其它模型的周额度忽略
-        self.assertEqual(o["rate_limits"]["seven_day"], {"used_percentage": 88.0, "resets_at": 1797166799})
+        self.assertEqual(o["rate_limits"]["seven_day"], {"used_percentage": 88.0, "resets_at": RESET_S})
         self.assertEqual(uw.convert(USAGE["plan"], 1)["rate_limits"]["seven_day_fable"]["used_percentage"], 18.0)   # 直接传 plan 层
 
     def test_five_hour_and_bad_input(self):
@@ -70,10 +73,9 @@ class CliTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             f = Path(d) / uw.OUT_NAME
             self.assertEqual(f.stat().st_mode & 0o777, 0o600)
-            q = quota.claude_quota(Path(d), int(f.stat().st_mtime * 1000))
+            q = quota.claude_quota(Path(d), int(time.time() * 1000))
             self.assertEqual([(w["key"], w["used"], w["est"]) for w in q["windows"]],
-                             [("seven_day", 88.0, False), ("seven_day_fable", 18.0, False)] if q["windows"][0]["est"] is False else
-                             [("seven_day", None, True), ("seven_day_fable", None, True)])
+                             [("seven_day", 88.0, False), ("seven_day_fable", 18.0, False)])
             self.assertEqual(q["plan"], "Ultra")
 
     def test_failure_keeps_old_file(self):
@@ -86,7 +88,6 @@ class CliTest(unittest.TestCase):
             self.assertEqual(self.run_cli(Path(d) / "nope", json.dumps(USAGE)).returncode, 1)
 
     def test_full_not_rewritten(self):
-        import time
         reset = "%s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
         full = {"plan": {"status": "ok", "plan": "Ultra", "windows": [
             {"label": "Weekly · all models", "percentUsed": 100, "resetsAt": reset},
