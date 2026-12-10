@@ -170,7 +170,7 @@ fn claude_quota(cfg: &Path, now_ms: i64) -> Option<Body> {
     let rl = raw.get("rate_limits")?.as_object()?;
     let at = raw.get("at").filter(|v| v.is_number())?.as_f64()? as i64;
     let mut wins = Vec::new();
-    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "7 天", 7.0 * 86400.0), ("seven_day_fable", "7 天 · Fable", 7.0 * 86400.0)] {
+    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "通用", 7.0 * 86400.0), ("seven_day_fable", "Fable 5", 7.0 * 86400.0)] {
         if let Some(w) = rl.get(key).filter(|w| w.is_object()) {
             wins.push(make_window(key, label, pct(w.get("used_percentage")), secs_to_ms(w.get("resets_at")), Some(length), now_ms));
         }
@@ -815,7 +815,7 @@ mod tests {
         let b2 = claude_quota(&d, NOW).unwrap();
         let keys: Vec<&str> = b2.windows.iter().map(|w| w.key.as_str()).collect();
         assert_eq!(keys, ["seven_day", "seven_day_fable"]);
-        assert_eq!((b2.windows[1].label.as_str(), b2.windows[1].used, b2.windows[1].est), ("7 天 · Fable", Some(18.0), false));
+        assert_eq!((b2.windows[1].label.as_str(), b2.windows[1].used, b2.windows[1].est), ("Fable 5", Some(18.0), false));
         fs::write(d.join(CLAUDE_FILE), f.to_string()).unwrap();
         assert!(claude_quota(&d.join("nope"), NOW).is_none());
         fs::write(d.join(CLAUDE_FILE), "坏的").unwrap();

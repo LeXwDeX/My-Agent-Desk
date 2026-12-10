@@ -79,7 +79,7 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .qh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
 .qh small{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;min-width:0}
 .qh em{margin-left:auto;font-style:normal;font-size:10.5px;color:var(--idle);flex:none}
-.qw{display:grid;grid-template-columns:7.4em minmax(40px,1fr) auto;align-items:center;gap:0 10px;padding:2px 0;font-size:11px}
+.qw{display:grid;grid-template-columns:5.2em minmax(40px,1fr) auto;align-items:center;gap:0 10px;padding:2px 0;font-size:11px}
 .qn{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .qbar{height:5px;background:var(--line);border-radius:3px;overflow:hidden}
 .qbar i{display:block;height:100%;background:var(--done);border-radius:3px;transition:width .8s ease}
@@ -2882,7 +2882,7 @@ function quotaSort(list){                                               // 卡�
 }
 function quotaFill(list){                                               // 有订阅数据但没有 Claude 卡片时补一张“无最新数据”的占位（Claude 只有 7 天窗口）；不改入参
   if(!Array.isArray(list)||!list.length||list.some(q=>q&&typeof q==="object"&&quotaGrp(q)===2)) return list;
-  return list.concat([{id:"app", label:"Claude", at:null, windows:[{key:"seven_day", label:"7 天", used:null, resets_at:null, est:true}, {key:"seven_day_fable", label:"7 天 · Fable", used:null, resets_at:null, est:true}]}]);
+  return list.concat([{id:"app", label:"Claude", at:null, windows:[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}, {key:"seven_day_fable", label:"Fable 5", used:null, resets_at:null, est:true}]}]);
 }
 function quotaReset(at, now, est, used){                                // 重置倒计时文案；est = 按窗口长度顺延推算的重置点，前面标“约”
   const t=quotaNum(at); if(t==null) return est?(used===0?"窗口未开始":"无最新数据"):"";   // est 且无重置点：用量未知 = 无最新数据；用量恰为 0 是旧数据（过期曾记 0）= 窗口未开始
@@ -2912,7 +2912,7 @@ function quotaHtml(list, now){                                          // 外�
   return list.map((q,i)=>{
     if(!q||typeof q!=="object") return "";
     const cl=quotaGrp(q)===2, src=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(cl&&w&&w.key==="five_hour"));   // Claude 只显示 7 天，不显示 5 小时
-    const wins=(cl&&!src.length?[{key:"seven_day", label:"7 天", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
+    const wins=(cl&&!src.length?[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
     const age=quotaAge(q.at, now);
     return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
       <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>

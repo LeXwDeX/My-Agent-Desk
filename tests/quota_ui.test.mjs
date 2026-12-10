@@ -29,7 +29,7 @@ test("两个页面的 <quota> 段落一致", () => {
 for (const file of ["index.html", "classic.html"]) {
   const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml, quotaSort, quotaFill } = load(file);
   const mk = (over = {}, win = {}) => [{ id: "app", label: "Claude", plan: "max", at: NOW - MIN,
-    windows: [{ key: "seven_day", label: "7 天", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
+    windows: [{ key: "seven_day", label: "通用", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
 
   test(file + "：百分比取整与着色阈值", () => {
     assert.equal(quotaPct(23.5), 24);
@@ -112,31 +112,32 @@ for (const file of ["index.html", "classic.html"]) {
     assert.ok(html.indexOf("CX") < html.indexOf("AG") && html.indexOf("AG") < html.indexOf("CL"));
   });
 
-  test(file + "：Claude 卡片只显示 7 天（不显示 5 小时），其它档位不受影响", () => {
+  test(file + "：Claude 卡片只显示周额度（不显示 5 小时），其它档位不受影响", () => {
     const wins = [{ key: "five_hour", label: "5 小时", used: 10, resets_at: NOW + HOUR, est: false },
-      { key: "seven_day", label: "7 天", used: 20, resets_at: NOW + 50 * HOUR, est: false }];
+      { key: "seven_day", label: "通用", used: 20, resets_at: NOW + 50 * HOUR, est: false }];
     const cl = quotaHtml([{ id: "app", label: "Claude", at: NOW, windows: wins }], NOW);
-    assert.match(cl, /7 天/);
+    assert.match(cl, /通用/);
     assert.doesNotMatch(cl, /5 小时/);
     const cx = quotaHtml([{ id: "codex", label: "Codex", at: NOW, windows: wins }], NOW);
     assert.match(cx, /5 小时/);
-    assert.match(cx, /7 天/);
-    // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，加上占位行，仍是两行高
+    assert.match(cx, /通用/);
+    // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的通用，加上占位行，仍是两行高
     const only5 = quotaHtml([{ id: "app", label: "Claude", at: NOW, windows: wins.slice(0, 1) }], NOW);
     assert.doesNotMatch(only5, /5 小时/);
-    assert.match(only5, /7 天<\/span>.*剩余 —<\/b> · 无最新数据/s);
+    assert.match(only5, /通用<\/span>.*剩余 —<\/b> · 无最新数据/s);
     assert.equal((only5.match(/class="qw /g) || []).length, 2);
   });
 
-  test(file + "：没有 Claude 数据时补一张“无最新数据”的 Claude 占位卡（单行 7 天）", () => {
+  test(file + "：没有 Claude 数据时补一张“无最新数据”的 Claude 占位卡（两行：通用、Fable 5）", () => {
     const cx = [{ id: "codex", label: "Codex", at: NOW, windows: [] }];
     const filled = quotaFill(cx);
     assert.equal(cx.length, 1);                                    // 不改入参
     assert.deepEqual(filled.map((q) => q.id), ["codex", "app"]);
     const html = quotaHtml(quotaSort(filled), NOW);
     assert.match(html, /Claude/);
-    assert.equal((html.match(/class="qw (?!sp)/g) || []).length, 2);   // 两行：7 天、7 天 · Fable
-    assert.match(html, /7 天 · Fable/);
+    assert.equal((html.match(/class="qw (?!sp)/g) || []).length, 2);   // 两行：通用、Fable 5
+    assert.match(html, /通用/);
+    assert.match(html, /Fable 5/);
     assert.doesNotMatch(html, /class="qw sp"/);                        // 两行齐了，不需要占位行
     assert.match(html, /剩余 —<\/b> · 无最新数据/);
     // 已有 Claude 卡片、没有任何订阅数据、畸形输入：都不补

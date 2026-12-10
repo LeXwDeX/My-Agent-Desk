@@ -64,8 +64,8 @@ _LIVE_LOCK = threading.Lock()
 _LIVE: dict[str, dict] = {}  # 档位目录 → {"best": {"at", "rl"}|None, "ok_at", "fail_until"（monotonic）, "running", "err"}
 
 # Claude statusline 的窗口：key → (显示名, 窗口秒数)
-CLAUDE_WINDOWS = {"five_hour": ("5 小时", 5 * 3600), "seven_day": ("7 天", 7 * 86400),
-                  "seven_day_fable": ("7 天 · Fable", 7 * 86400)}   # 订阅按模型单列的周额度
+CLAUDE_WINDOWS = {"five_hour": ("5 小时", 5 * 3600), "seven_day": ("通用", 7 * 86400),
+                  "seven_day_fable": ("Fable 5", 7 * 86400)}   # Claude 订阅只有周额度：通用（全部模型）+ 按模型单列的 Fable 5
 SPEND_PERIOD_SECS = {"daily": 86400, "weekly": 7 * 86400}
 
 
