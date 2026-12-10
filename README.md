@@ -257,9 +257,9 @@ Antigravity 没有进程登记，没在运行的会话一律算“已完成”�
 
 ### Codex 档位
 
-档位带 `"kind": "codex"` 时，只读打开 Codex 根目录（默认 `~/.codex`；使用默认目录且设置了环境变量 `CODEX_HOME` 时以它为准，档位里显式写了别的 `dir` 则以档位为准）下的 `state_5.sqlite`，只取会话标题、工作目录、时间、模型这些元数据，**不读会话内容，也不解析 rollout 文件**。local 模式（`server.py`）与推送采集器 `deck-push` 口径一致：
+档位带 `"kind": "codex"` 时，只读打开 Codex 根目录（默认 `~/.codex`；使用默认目录且设置了环境变量 `CODEX_HOME` 时以它为准，档位里显式写了别的 `dir` 则以档位为准）下的 `state_5.sqlite`，只读线程标题、工作目录、时间、模型这些元数据，**不读 `preview`、`first_user_message` 等对话内容列，也不读 rollout 文件**。local 模式（`server.py`）与推送采集器 `deck-push` 口径一致：
 
-- `threads` 表：标题依次取 `title`、`name`、`preview`、`first_user_message` 里第一个非空值（压成一行、去控制字符、最多 160 字）；项目名取 `cwd` 的最后一段目录，没有则显示 `codex`；开始时间取 `created_at_ms`，最后活动取 `updated_at_ms`（缺则 `recency_at_ms`）；已归档（`archived = 1`）的不显示；模型取 `model`。最后活动在 90 秒内视为正在工作，不在窗口内且不在工作的丢弃。
+- `threads` 表：标题依次取 `title`、`name` 里第一个非空值（压成一行、去控制字符、最多 160 字），两者都没有时显示项目名；项目名取 `cwd` 的最后一段目录，没有则显示 `codex`；开始时间取 `created_at_ms`，最后活动取 `updated_at_ms`（缺则 `recency_at_ms`）；已归档（`archived = 1`）的不显示；模型取 `model`。最后活动在 90 秒内视为正在工作，不在窗口内且不在工作的丢弃。
 - `thread_spawn_edges` 表与 `attached_thread_parent_id` 列：有父线程的当子 agent 挂到父会话下（子线程再派的子线程挂到最上层的主会话）；父线程不在窗口内时，子线程自己当主会话。
 - 先用 `PRAGMA table_info` 探测列，缺哪列就跳过哪个字段；库不存在、被锁或格式与预期不同时，该档位为空，不影响其它档位。
 

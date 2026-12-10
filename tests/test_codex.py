@@ -59,11 +59,16 @@ class Fixture:
         self._t.cleanup()
 
 
+LEAK_PREVIEW = "LEAK-PREVIEW-标记"  # 对话内容列里的标记文本：采集结果里不得出现
+LEAK_FIRST = "LEAK-FIRST-标记"
+
+
 def fill(fx):
     """两端共用的仿真数据（Rust 端 fixture 逐行对应）。"""
     fx.add("live", 30, created_ago=3600, title="  跑着的\n任务 ", cwd="/work/proj-a", model="gpt-5")
-    fx.add("idle", 3 * H, title="", name=None, preview="  ", first="第一句\n话", cwd="/work/proj-b/")
-    fx.add("named", 2 * H, title=None, name="命名线程", preview="预览", cwd="")
+    fx.add("idle", 3 * H, title="", name=None, preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-b/")  # 没有标题：用项目名，不取对话内容
+    fx.add("named", 2 * H, title=None, name="命名线程", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="")
+    fx.add("both", 100 * 60, title="线程标题", name="线程名", preview=LEAK_PREVIEW, first=LEAK_FIRST, cwd="/work/proj-c")  # title 优先于 name
     fx.add("old", 40 * H, title="太旧")
     fx.add("arch", 60, title="归档的", archived=1)
     fx.add("p", 600, title="主线程")
@@ -87,9 +92,10 @@ def shape(groups):
 
 
 EXPECTED = [
+    ("both", "idle", "proj-c", "线程标题", []),
     ("c_oldparent", "idle", "proj-a", "旧父的子", []),
     ("evil", "idle", "proj-a", "abc " + "长" * 156, []),
-    ("idle", "idle", "proj-b", "第一句 话", []),
+    ("idle", "idle", "proj-b", "proj-b", []),
     ("live", "working", "proj-a", "跑着的 任务", []),
     ("named", "idle", "codex", "命名线程", []),
     ("orphan", "idle", "proj-a", "孤儿", []),
@@ -147,6 +153,35 @@ class Collect(unittest.TestCase):
         self.assertEqual((agents["c_edge"]["agent_name"], agents["c_att"]["agent_name"], agents["g"]["agent_name"]), ("worker", "Hume", "tester"))
         self.assertAlmostEqual(by["rec"]["last"] / 1000, NOW - 120, delta=3)  # updated_at_ms 缺则用 recency_at_ms
         self.assertEqual(len(by["evil"]["title"]), 160)
+
+    def test_title_never_from_conversation_columns(self):
+        fill(self.fx)
+        got = self.run_collect()
+        self.assertNotIn("LEAK-", repr(got))  # preview / first_user_message 的内容不出现在任何字段里
+        by = {g["id"]: g for g in got}
+        self.assertEqual((by["idle"]["title"], by["idle"]["project"]), ("proj-b", "proj-b"))  # title / name 为空：标题是项目名
+        self.assertEqual(by["named"]["title"], "命名线程")  # name 兜底
+        self.assertEqual(by["both"]["title"], "线程标题")  # title 优先于 name
+
+    def test_sql_does_not_touch_conversation_columns(self):
+        fill(self.fx)
+        stmts = []
+        orig = codex._ro
+
+        def spy(path):
+            con = orig(path)
+            con.set_trace_callback(stmts.append)
+            return con
+
+        codex._ro = spy
+        try:
+            self.run_collect()
+        finally:
+            codex._ro = orig
+        sql = " ".join(stmts).lower()
+        self.assertIn("from threads", sql)
+        self.assertNotIn("preview", sql)
+        self.assertNotIn("first_user_message", sql)
 
     def test_live_kept_beyond_horizon(self):
         self.fx.add("busy", 30, title="窗口比 90 秒还短")

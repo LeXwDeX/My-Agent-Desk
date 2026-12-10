@@ -3,7 +3,8 @@
 //! - `threads` 表：线程标题、工作目录、时间、模型、归档标记、父线程（attached_thread_parent_id）。
 //! - `thread_spawn_edges` 表：父子线程关系（子线程挂到父线程的 agents 下）。
 //!
-//! 只取标题、目录、时间等元数据，不读会话内容，也不解析 rollout 文件。SQLite 全程只读；
+//! 只读线程标题（title / name 两列，没有标题时显示项目名）、目录、时间、模型；不读 preview、first_user_message
+//! 等对话内容列，也不解析 rollout 文件。SQLite 全程只读；
 //! 库不存在、被锁、打不开、表或列与预期不同时返回空列表，不影响其它档位。列名先用 PRAGMA table_info 探测，缺哪列就跳过哪个字段。
 //! 返回值沿用 Antigravity 的 `Group` / `Conv`，scan 对两者走同一段拼装代码。
 
@@ -136,13 +137,11 @@ fn read(db: &Path, horizon: f64, now: f64) -> rusqlite::Result<Vec<Conv>> {
         txt("agent_nickname"),
         txt("title"),
         txt("name"),
-        txt("preview"),
-        txt("first_user_message"),
     ]
     .join(", ");
     let archived = if has("archived") { " AND COALESCE(archived, 0) != 1" } else { "" };
     let floor_ms = (horizon.min(now - LIVE_SECS) * 1000.0) as i64; // 窗口内的，加上最近 LIVE_SECS 内有更新（执行中）的
-    let rows: Vec<[Sql; 12]> = {
+    let rows: Vec<[Sql; 10]> = {
         let mut st = con.prepare(&format!("SELECT {sel} FROM threads WHERE {last_expr} >= ?1{archived} ORDER BY {last_expr} DESC LIMIT ?2"))?;
         let mut q = st.query(rusqlite::params![floor_ms, MAX_ROWS])?;
         let mut out = Vec::new();
@@ -164,13 +163,15 @@ fn read(db: &Path, horizon: f64, now: f64) -> rusqlite::Result<Vec<Conv>> {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut items = Vec::new();
-    for [tid, last, created, cwd, model, att, role, nick, t0, t1, t2, t3] in rows {
+    for [tid, last, created, cwd, model, att, role, nick, t0, t1] in rows {
         let tid = text(&tid);
         let Some(last) = int(&last) else { continue };
         if tid.is_empty() || !seen.insert(tid.clone()) {
             continue; // 重复 id 只留第一条
         }
-        let title = [t0, t1, t2, t3].iter().map(|x| one_line(&text(x), TITLE_MAX)).find(|t| !t.is_empty()).unwrap_or_default();
+        let project = project_of(&text(&cwd));
+        // 没有标题用项目名，不取对话内容
+        let title = [t0, t1].iter().map(|x| one_line(&text(x), TITLE_MAX)).find(|t| !t.is_empty()).unwrap_or_else(|| project.clone());
         let start = int(&created).unwrap_or(last).min(last);
         let parent = match edges.get(&tid).filter(|p| !p.is_empty()) {
             Some(p) => p.clone(),
@@ -182,7 +183,7 @@ fn read(db: &Path, horizon: f64, now: f64) -> rusqlite::Result<Vec<Conv>> {
             title,
             start,
             last,
-            project: project_of(&text(&cwd)),
+            project,
             parent: if parent == tid { String::new() } else { parent },
             agent_name,
             status: if now - last as f64 / 1000.0 < LIVE_SECS { "working" } else { "idle" },
@@ -337,12 +338,17 @@ mod tests {
         }
     }
 
+    const LEAK_PREVIEW: &str = "LEAK-PREVIEW-标记";
+    const LEAK_FIRST: &str = "LEAK-FIRST-标记";
+
     /// 两端共用的仿真数据（tests/test_codex.py 的 fill 逐行对应）
     fn fill(fx: &Fx) {
         let r = Row::default;
         fx.add("live", 30.0, Row { created_ago: Some(3600.0), title: Some("  跑着的\n任务 "), cwd: "/work/proj-a", model: Some("gpt-5"), ..r() });
-        fx.add("idle", 3.0 * H, Row { title: Some(""), preview: Some("  "), first: Some("第一句\n话"), cwd: "/work/proj-b/", ..r() });
-        fx.add("named", 2.0 * H, Row { name: Some("命名线程"), preview: Some("预览"), cwd: "", ..r() });
+        // 没有标题：用项目名，不取对话内容（preview / first_user_message 里放标记文本，结果里不得出现）
+        fx.add("idle", 3.0 * H, Row { title: Some(""), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-b/", ..r() });
+        fx.add("named", 2.0 * H, Row { name: Some("命名线程"), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "", ..r() });
+        fx.add("both", 6000.0, Row { title: Some("线程标题"), name: Some("线程名"), preview: Some(LEAK_PREVIEW), first: Some(LEAK_FIRST), cwd: "/work/proj-c", ..r() }); // title 优先于 name
         fx.add("old", 40.0 * H, Row { title: Some("太旧"), ..r() });
         fx.add("arch", 60.0, Row { title: Some("归档的"), archived: 1, ..r() });
         fx.add("p", 600.0, Row { title: Some("主线程"), ..r() });
@@ -384,8 +390,9 @@ mod tests {
     fn expected() -> Vec<Shape> {
         let evil = format!("abc {}", "长".repeat(156));
         let mut v = want(&[
+            ("both", "idle", "proj-c", "线程标题", &[]),
             ("c_oldparent", "idle", "proj-a", "旧父的子", &[]),
-            ("idle", "idle", "proj-b", "第一句 话", &[]),
+            ("idle", "idle", "proj-b", "proj-b", &[]),
             ("live", "working", "proj-a", "跑着的 任务", &[]),
             ("named", "idle", "codex", "命名线程", &[]),
             ("orphan", "idle", "proj-a", "孤儿", &[]),
@@ -432,6 +439,21 @@ mod tests {
         assert_eq!((name("c_edge"), name("c_att"), name("g")), ("worker".to_owned(), "Hume".to_owned(), "tester".to_owned()));
         assert!((((by("rec").lead.last / 1000) as f64) - (now() - 120.0)).abs() < 3.0); // updated_at_ms 缺则用 recency_at_ms
         assert_eq!(by("evil").lead.title.chars().count(), 160);
+    }
+
+    #[test]
+    fn title_never_from_conversation_columns() {
+        let fx = Fx::new("leak", Some(FULL), Some(EDGES));
+        fill(&fx);
+        let got = fx.run(12.0);
+        let all: Vec<&Conv> = got.iter().flat_map(|g| std::iter::once(&g.lead).chain(g.agents.iter())).collect();
+        // preview / first_user_message 的内容不出现在任何字段里
+        assert!(all.iter().all(|c| ![&c.id, &c.title, &c.project, &c.agent_name].iter().any(|f| f.contains("LEAK-"))));
+        assert!(all.iter().all(|c| !format!("{:?}", c.detail).contains("LEAK-")));
+        let by = |id: &str| &got.iter().find(|g| g.lead.id == id).unwrap().lead;
+        assert_eq!((by("idle").title.as_str(), by("idle").project.as_str()), ("proj-b", "proj-b")); // title / name 为空：标题是项目名
+        assert_eq!(by("named").title, "命名线程"); // name 兜底
+        assert_eq!(by("both").title, "线程标题"); // title 优先于 name
     }
 
     #[test]

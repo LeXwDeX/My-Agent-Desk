@@ -1,6 +1,7 @@
 """Codex 数据采集：只读 <Codex 根目录>/state_5.sqlite 的 threads 表（以及 thread_spawn_edges 表的父子关系）。
 
-只取线程标题、工作目录、时间、模型与父子关系，不读会话内容，也不解析 rollout 文件。
+只读线程标题（title / name 两列，没有标题时显示项目名）、工作目录、时间、模型与父子关系；
+不读 preview、first_user_message 等对话内容列，也不解析 rollout 文件。
 Codex 根目录默认 ~/.codex，环境变量 CODEX_HOME 设置后代替默认值；档位配置里显式写了别的 dir 则以档位为准。
 
 全程只读（SQLite mode=ro）。库不存在、被锁、打不开、表或列与预期不同（Codex 版本不同）时返回空列表，
@@ -24,7 +25,7 @@ DB_NAME = "state_5.sqlite"
 LIVE_SECS = antigravity.LIVE_SECS  # 线程在这段时间内有更新，视为仍在工作（与 Antigravity 同一常量）
 MAX_ROWS = 300
 TITLE_MAX = 160  # 与 hub 对标题的长度上限一致
-TEXT_PREFIX = 1000  # 文本列只在 SQL 里取前这么多字符，免得把整段首条消息读出来
+TEXT_PREFIX = 1000  # 文本列只在 SQL 里取前这么多字符
 
 _CTRL = {chr(c) for c in range(32)} | {"\x7f"}
 _ERR: dict[str, str] = {}  # 上一次的读取错误（按库路径），只用于去重日志
@@ -105,7 +106,7 @@ def _read(db: Path, horizon: float, now: float) -> list[dict]:
         txt = lambda c: f"substr({c}, 1, {TEXT_PREFIX})" if has(c) else "NULL"  # noqa: E731
         sel = ", ".join([
             "id", last_expr, created_expr, txt("cwd"), txt("model"), txt("attached_thread_parent_id"),
-            txt("agent_role"), txt("agent_nickname"), txt("title"), txt("name"), txt("preview"), txt("first_user_message"),
+            txt("agent_role"), txt("agent_nickname"), txt("title"), txt("name"),
         ])
         where = f"{last_expr} >= ?" + (" AND COALESCE(archived, 0) != 1" if has("archived") else "")
         floor_ms = int(min(horizon, now - LIVE_SECS) * 1000)  # 窗口内的，加上最近 LIVE_SECS 内有更新（执行中）的
@@ -125,12 +126,13 @@ def _read(db: Path, horizon: float, now: float) -> list[dict]:
         tid, last = _str(tid), _int(last)
         if not tid or last is None or tid in items:  # 重复 id 只留第一条（同 Rust 端）
             continue
-        title = next((t for t in (one_line(x, TITLE_MAX) for x in titles) if t), "")
+        project = project_of(cwd)
+        title = next((t for t in (one_line(x, TITLE_MAX) for x in titles) if t), "") or project  # 没有标题用项目名，不取对话内容
         start = _int(created)
         parent = edges.get(tid) or _str(att).strip()
         items[tid] = {
             "id": tid, "title": title, "last": last, "start": min(start if start is not None else last, last),
-            "project": project_of(cwd), "parent": "" if parent == tid else parent,
+            "project": project, "parent": "" if parent == tid else parent,
             "agent_name": one_line(role, 40) or one_line(nick, 40), "model": one_line(model, 80) or None,
             "status": "working" if now - last / 1000 < LIVE_SECS else "idle", "tool": None, "reply": None,
         }
