@@ -265,7 +265,7 @@ Antigravity 没有进程登记，没在运行的会话一律算“已完成”�
 
 | 订阅 | 数据来源 | 说明 |
 | --- | --- | --- |
-| Claude | Claude Code 的 statusLine 把 stdin 里的 `rate_limits`（5 小时 / 7 天窗口）写到 `<配置目录>/agent-deck-rate-limits.json` | 只对 Claude.ai 订阅账号有效，且要等会话收到第一次 API 响应后才有数据。`deploy/claude-statusline-capture.py install` 配置 `settings.json` 的 `statusLine`（已有 statusLine 时串联保留原命令，原配置备份在 `settings.json.bak-agent-deck`），`uninstall` 还原；macOS 的 `install-push.sh` 会自动执行 install |
+| Claude | Claude Code 的 statusLine 把 stdin 里的 `rate_limits`（5 小时 / 7 天窗口）写到 `<配置目录>/agent-deck-rate-limits.json` | 只对 Claude.ai 订阅账号有效，且要等会话收到第一次 API 响应后才有数据。`deploy/claude-statusline-capture.py install` 配置 `settings.json` 的 `statusLine`（已有 statusLine 时串联保留原命令，原配置备份在 `settings.json.bak-agent-deck`），`uninstall` 还原；macOS 的 `install-push.sh` 会自动执行 install <br>**Claude App（桌面应用）不执行 statusLine**：用定时任务调用应用内的用量查询，把结果交给 `deploy/claude-usage-write.py`（stdin 传查询返回的 JSON）写同一个文件；认 `Weekly · all models` → 「通用」、`Weekly · Fable` → 「Fable 5」（卡片上 Claude 只显示周额度，不显示 5 小时），所有窗口都已 100% 且文件里已记着同样的满额时不再重写。脚本需放到固定位置（与 statusLine 脚本同目录），定时任务只调这一份 |
 | Codex | 优先让本机 `codex app-server` 查询账号的限额（实时）；找不到 codex 或查询失败时，回退到 `~/.codex/sessions`、`archived_sessions` 里最近 rollout（`.jsonl` 或压缩后的 `.jsonl.zst`）最后一条 `token_count` 事件的 `rate_limits` | 实时查询只用 Codex 自己的登录态，采集器不读取、不保存令牌，只取限额数字；在后台线程里刷新，结果缓存 60 秒（超过 5 分钟不用，失败 120 秒后重试，整次查询超时 15 秒），`deck-push --once` 会等一次刷新完成。codex 的查找顺序：环境变量 `DECK_CODEX_BIN`（设置后只认它）、`PATH` 里的 `codex`、macOS 上 ChatGPT 桌面应用内置的 codex。回退的 rollout 快照免凭据，是上一次使用时的数据；读 `.zst` 需要 Python 3.14+（`server.py`）或 `deck-push`（内置解压） |
 | Antigravity | 调本机 language server 的 `GetUserStatus`（只连 `127.0.0.1`，端口与令牌取自 `daemon/hub_*.json`，且要求文件属当前用户、进程仍存活） | 令牌只在进程内使用，不打印、不落盘、不上报；返回里的账号信息一律不读，只取套餐名与各模型的额度，按“重置时间 + 剩余比例”分组。接口结果缓存 30 秒（失败 15 秒后重试） |
 

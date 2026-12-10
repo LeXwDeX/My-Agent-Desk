@@ -16,7 +16,7 @@ const load = (file) => {
   assert.ok(hm, file + " 里找不到 h()");
   const sCol = (id) => "var(--" + String(id || "").split("@")[0] + ")";
   return new Function(hm[0] + "\nconst sCol=" + sCol.toString() + ";\n" + block(file) +
-    "\nreturn {quotaPct,quotaLevel,quotaReset,quotaAge,quotaHtml,quotaSort};")();
+    "\nreturn {quotaPct,quotaLevel,quotaReset,quotaAge,quotaHtml,quotaSort,quotaFill};")();
 };
 
 const MIN = 60e3, HOUR = 3600e3;
@@ -27,9 +27,9 @@ test("两个页面的 <quota> 段落一致", () => {
 });
 
 for (const file of ["index.html", "classic.html"]) {
-  const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml, quotaSort } = load(file);
+  const { quotaPct, quotaLevel, quotaReset, quotaAge, quotaHtml, quotaSort, quotaFill } = load(file);
   const mk = (over = {}, win = {}) => [{ id: "app", label: "Claude", plan: "max", at: NOW - MIN,
-    windows: [{ key: "five_hour", label: "5 小时", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
+    windows: [{ key: "seven_day", label: "通用", used: 23.5, resets_at: NOW + 2.5 * HOUR, est: false, ...win }], ...over }];
 
   test(file + "：百分比取整与着色阈值", () => {
     assert.equal(quotaPct(23.5), 24);
@@ -89,27 +89,62 @@ for (const file of ["index.html", "classic.html"]) {
     assert.match(quotaHtml(mk({}, { used: null, est: true, resets_at: NOW + 3 * HOUR }), NOW), /剩余 —<\/b> · 约 3 小时后重置/);
   });
 
-  test(file + "：卡片排序 Claude | Codex | Antigravity，组内保持原顺序", () => {
+  test(file + "：卡片排序 Codex | Antigravity | Claude，组内保持原顺序", () => {
     const ids = (l) => quotaSort(l).map((q) => q.id);
     const mkq = (...xs) => xs.map((id) => ({ id }));
-    assert.deepEqual(ids(mkq("agy", "codex", "app", "cli")), ["app", "cli", "codex", "agy"]);
-    assert.deepEqual(ids(mkq("codex", "ds", "agy", "qwen", "app")), ["ds", "qwen", "app", "codex", "agy"]);
+    assert.deepEqual(ids(mkq("agy", "codex", "app", "cli")), ["codex", "agy", "app", "cli"]);
+    assert.deepEqual(ids(mkq("codex", "ds", "agy", "qwen", "app")), ["codex", "agy", "ds", "qwen", "app"]);
     // 多设备：按去掉 @设备 后缀的基础 id 分组
     assert.deepEqual(ids(mkq("agy@B", "codex@A", "app@A", "codex@B", "cli@B", "agy@A")),
-      ["app@A", "cli@B", "codex@A", "codex@B", "agy@B", "agy@A"]);
-    assert.deepEqual(ids(mkq("codex@A", "app")), ["app", "codex@A"]);
+      ["codex@A", "codex@B", "agy@B", "agy@A", "app@A", "cli@B"]);
+    assert.deepEqual(ids(mkq("codex@A", "app")), ["codex@A", "app"]);
     // 不修改入参
-    const src = mkq("agy", "app"); quotaSort(src); assert.deepEqual(ids(src.slice()), ["app", "agy"]); assert.equal(src[0].id, "agy");
-    // 畸形输入不抛错：非数组原样返回，数组里的非法项归入第 1 组并保持相对顺序
+    const src = mkq("agy", "app"); quotaSort(src); assert.deepEqual(ids(src.slice()), ["agy", "app"]); assert.equal(src[0].id, "agy");
+    // 畸形输入不抛错：非数组原样返回，数组里的非法项归入 Claude 组（最后）并保持相对顺序
     for (const bad of [undefined, null, {}, "x", 5]) assert.doesNotThrow(() => quotaSort(bad));
     assert.equal(quotaSort(null), null);
     const weird = [{ id: "agy" }, null, 3, "x", {}, { id: 7 }, { id: "codex" }, { id: null }];
     assert.doesNotThrow(() => quotaSort(weird));
-    assert.deepEqual(quotaSort(weird), [null, 3, "x", {}, { id: 7 }, { id: null }, { id: "codex" }, { id: "agy" }]);
+    assert.deepEqual(quotaSort(weird), [{ id: "codex" }, { id: "agy" }, null, 3, "x", {}, { id: 7 }, { id: null }]);
     assert.doesNotThrow(() => quotaHtml(quotaSort(weird), NOW));
     // 排序后渲染顺序即卡片顺序
     const html = quotaHtml(quotaSort([{ id: "agy", label: "AG" }, { id: "codex", label: "CX" }, { id: "app", label: "CL" }]), NOW);
-    assert.ok(html.indexOf("CL") < html.indexOf("CX") && html.indexOf("CX") < html.indexOf("AG"));
+    assert.ok(html.indexOf("CX") < html.indexOf("AG") && html.indexOf("AG") < html.indexOf("CL"));
+  });
+
+  test(file + "：Claude 卡片只显示周额度（不显示 5 小时），其它档位不受影响", () => {
+    const wins = [{ key: "five_hour", label: "5 小时", used: 10, resets_at: NOW + HOUR, est: false },
+      { key: "seven_day", label: "通用", used: 20, resets_at: NOW + 50 * HOUR, est: false }];
+    const cl = quotaHtml([{ id: "app", label: "Claude", at: NOW, windows: wins }], NOW);
+    assert.match(cl, /通用/);
+    assert.doesNotMatch(cl, /5 小时/);
+    const cx = quotaHtml([{ id: "codex", label: "Codex", at: NOW, windows: wins }], NOW);
+    assert.match(cx, /5 小时/);
+    assert.match(cx, /通用/);
+    // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的通用，加上占位行，仍是两行高
+    const only5 = quotaHtml([{ id: "app", label: "Claude", at: NOW, windows: wins.slice(0, 1) }], NOW);
+    assert.doesNotMatch(only5, /5 小时/);
+    assert.match(only5, /通用<\/span>.*剩余 —<\/b> · 无最新数据/s);
+    assert.equal((only5.match(/class="qw /g) || []).length, 2);
+  });
+
+  test(file + "：没有 Claude 数据时补一张“无最新数据”的 Claude 占位卡（两行：通用、Fable 5）", () => {
+    const cx = [{ id: "codex", label: "Codex", at: NOW, windows: [] }];
+    const filled = quotaFill(cx);
+    assert.equal(cx.length, 1);                                    // 不改入参
+    assert.deepEqual(filled.map((q) => q.id), ["codex", "app"]);
+    const html = quotaHtml(quotaSort(filled), NOW);
+    assert.match(html, /Claude/);
+    assert.equal((html.match(/class="qw (?!sp)/g) || []).length, 2);   // 两行：通用、Fable 5
+    assert.match(html, /通用/);
+    assert.match(html, /Fable 5/);
+    assert.doesNotMatch(html, /class="qw sp"/);                        // 两行齐了，不需要占位行
+    assert.match(html, /剩余 —<\/b> · 无最新数据/);
+    // 已有 Claude 卡片、没有任何订阅数据、畸形输入：都不补
+    const have = [{ id: "cli", label: "Claude" }];
+    assert.equal(quotaFill(have), have);
+    assert.deepEqual(quotaFill([]), []);
+    for (const bad of [undefined, null, {}, "x"]) assert.equal(quotaFill(bad), bad);
   });
 
   test(file + "：超过 48 小时显示本地的星期 + 时刻", () => {

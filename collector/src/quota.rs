@@ -1,6 +1,7 @@
 //! 订阅用量采集：与仓库根目录的 quota.py 同口径（字段、顺延规则、缓存策略都对齐）。
 //!
-//! - Claude：statusline 脚本（deploy/claude-statusline-capture.py）写在 `<配置目录>/agent-deck-rate-limits.json` 的 rate_limits。
+//! - Claude：statusline 脚本（deploy/claude-statusline-capture.py）写在 `<配置目录>/agent-deck-rate-limits.json` 的 rate_limits；
+//!   Claude App 不执行 statusLine，由定时任务经 deploy/claude-usage-write.py 写同一个文件。
 //! - Codex：优先让本机 `codex app-server` 查询账号的限额（实时；只用 Codex 自己的登录态，这里不读取也不保存任何令牌，只取限额数字）；
 //!   找不到 codex、查询失败或结果超过 5 分钟时，回退到 `~/.codex` 里最近 rollout（`.jsonl` 或完工后的 `.jsonl.zst`）
 //!   最后一条 token_count 事件的 rate_limits。实时查询在后台线程里刷新，采集函数只读缓存（`--once` 例外：等一次刷新完成）。
@@ -169,7 +170,7 @@ fn claude_quota(cfg: &Path, now_ms: i64) -> Option<Body> {
     let rl = raw.get("rate_limits")?.as_object()?;
     let at = raw.get("at").filter(|v| v.is_number())?.as_f64()? as i64;
     let mut wins = Vec::new();
-    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "7 天", 7.0 * 86400.0)] {
+    for (key, label, length) in [("five_hour", "5 小时", 5.0 * 3600.0), ("seven_day", "通用", 7.0 * 86400.0), ("seven_day_fable", "Fable 5", 7.0 * 86400.0)] {
         if let Some(w) = rl.get(key).filter(|w| w.is_object()) {
             wins.push(make_window(key, label, pct(w.get("used_percentage")), secs_to_ms(w.get("resets_at")), Some(length), now_ms));
         }
@@ -806,6 +807,16 @@ mod tests {
         assert_eq!(b.windows.len(), 2);
         assert_eq!((b.windows[0].used, b.windows[0].est), (Some(23.46), false));
         assert!(b.windows[1].est && b.windows[1].resets_at.unwrap() > NOW && b.windows[1].used.is_none());
+        // 订阅按模型单列的周额度（Fable）：紧跟在 7 天之后
+        let f2 = json!({"at": at, "rate_limits": {
+            "seven_day": {"used_percentage": 88, "resets_at": (NOW + 86_400_000) / 1000},
+            "seven_day_fable": {"used_percentage": 18, "resets_at": (NOW + 86_400_000) / 1000}}});
+        fs::write(d.join(CLAUDE_FILE), f2.to_string()).unwrap();
+        let b2 = claude_quota(&d, NOW).unwrap();
+        let keys: Vec<&str> = b2.windows.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["seven_day", "seven_day_fable"]);
+        assert_eq!((b2.windows[1].label.as_str(), b2.windows[1].used, b2.windows[1].est), ("Fable 5", Some(18.0), false));
+        fs::write(d.join(CLAUDE_FILE), f.to_string()).unwrap();
         assert!(claude_quota(&d.join("nope"), NOW).is_none());
         fs::write(d.join(CLAUDE_FILE), "坏的").unwrap();
         assert!(claude_quota(&d, NOW).is_none());

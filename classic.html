@@ -57,10 +57,10 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .bar i{display:block;height:100%;background:var(--work);transition:width .8s ease}
 
 /* quota 订阅用量 */
-.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:8px 10px;margin:0 0 12px}
+.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 10px;margin:0 0 12px}
 .quota[hidden]{display:none}
 .qd{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
-.qh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:5px;white-space:nowrap}
+.qh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:5px;min-height:16px;white-space:nowrap}
 .qh i{width:8px;height:8px;border-radius:2px;background:var(--qc);flex:none;align-self:center}
 .qh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
 .qh small{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -74,6 +74,7 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .qt b{font-weight:700;color:var(--text)}
 .qw.warn .qt b{color:var(--work)} .qw.crit .qt b{color:var(--fail)} .qw.na .qt b{color:var(--faint)}
 .qw.exp .qt{color:var(--faint)}
+.qw.sp{visibility:hidden}
 .qd.stale .qbar{opacity:.35} .qd.stale .qt b{opacity:.6}
 
 /* sources */
@@ -314,10 +315,14 @@ const QUOTA_STALE_MS=15*60e3, QUOTA_FAR_MS=48*3600e3, QUOTA_DAYS=["周日","周�
 const quotaNum=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
 function quotaPct(used){ const n=quotaNum(used); return n==null?null:Math.max(0,Math.min(100,Math.round(n))) }   // 已用 %，取整到 0~100；未知 → null
 function quotaLevel(pct){ return pct==null?"na":pct>=95?"crit":pct>=80?"warn":"ok" }                          // ≥95 危险，≥80 警示
-function quotaSort(list){                                               // 卡片固定为 Claude | Codex | Antigravity；组内保持原顺序（基础 id = 去掉 @设备 后缀）
+const quotaGrp=q=>{ const b=String(q&&typeof q==="object"?q.id??"":"").split("@")[0]; return b==="codex"?0:b==="agy"?1:2 };   // 0 Codex | 1 Antigravity | 2 Claude（其余档位）
+function quotaSort(list){                                               // 卡片固定为 Codex | Antigravity | Claude；组内保持原顺序（基础 id = 去掉 @设备 后缀）
   if(!Array.isArray(list)) return list;
-  const grp=q=>{ const b=String(q&&typeof q==="object"?q.id??"":"").split("@")[0]; return b==="codex"?1:b==="agy"?2:0 };
-  return list.map((q,i)=>[grp(q),i,q]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
+  return list.map((q,i)=>[quotaGrp(q),i,q]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
+}
+function quotaFill(list){                                               // 有订阅数据但没有 Claude 卡片时补一张“无最新数据”的占位（Claude 只有 7 天窗口）；不改入参
+  if(!Array.isArray(list)||!list.length||list.some(q=>q&&typeof q==="object"&&quotaGrp(q)===2)) return list;
+  return list.concat([{id:"app", label:"Claude", at:null, windows:[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}, {key:"seven_day_fable", label:"Fable 5", used:null, resets_at:null, est:true}]}]);
 }
 function quotaReset(at, now, est, used){                                // 重置倒计时文案；est = 按窗口长度顺延推算的重置点，前面标“约”
   const t=quotaNum(at); if(t==null) return est?(used===0?"窗口未开始":"无最新数据"):"";   // est 且无重置点：用量未知 = 无最新数据；用量恰为 0 是旧数据（过期曾记 0）= 窗口未开始
@@ -346,10 +351,12 @@ function quotaHtml(list, now){                                          // 外�
   if(!Array.isArray(list)) return "";
   return list.map((q,i)=>{
     if(!q||typeof q!=="object") return "";
-    const age=quotaAge(q.at, now), wins=(Array.isArray(q.windows)?q.windows:[]).map(w=>quotaWin(w, now));
+    const cl=quotaGrp(q)===2, src=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(cl&&w&&w.key==="five_hour"));   // Claude 只显示 7 天，不显示 5 小时
+    const wins=(cl&&!src.length?[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
+    const age=quotaAge(q.at, now);
     return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
       <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>
-      ${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}
+      ${quotaGrp(q)===2&&wins.length===1?`<div class="qw sp" aria-hidden="true"><span class="qn">天</span><span class="qbar"></span><span class="qt"><b>剩</b></span></div>`:""}${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}
     </div>`;
   }).join("");
 }
@@ -432,7 +439,7 @@ function renderSources(){
 
 function renderQuota(){
   const el=$("quota"); if(!el) return;
-  const html=quotaHtml(quotaSort(S.data.quotas), now());
+  const html=quotaHtml(quotaSort(quotaFill(S.data.quotas)), now());
   el.hidden=!html; patch(el,html);
 }
 
