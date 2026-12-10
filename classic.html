@@ -301,32 +301,36 @@ function shortModel(m){
 }
 // </model>
 
-// <tasksum> 按平台的任务统计（纯函数，不碰 DOM）：数据来自 state.sources，分组按去掉 @设备 后缀的基础 id；“执行中”= source.working，“总数量”= source.sessions（看板现有口径）
+// <tasksum> 按平台的任务统计（纯函数，不碰 DOM）：任务 = 项目（同一设备上 project 相同的会话合并，与任务栏 projKey 同口径），数据来自 state.leads；平台按 lead.src 去掉 @设备 后缀的基础 id 分组
 const TS_FIXED=[{key:"claude",title:"Claude 任务",ids:["app","cli"],col:"app"},{key:"agy",title:"Antigravity（谷歌）任务",ids:["agy"],col:"agy"},{key:"codex",title:"Codex 任务",ids:["codex"],col:"codex"}];   // 三个平台一直显示，没有会话也是 0
-const tsCount=v=>typeof v==="number"&&Number.isFinite(v)&&v>0?Math.floor(v):0;
 const tsBase=id=>String(id??"").split("@")[0];
+const tsLive=l=>l.status==="working"||l.status==="idle";                 // 与任务栏 isLive 同义
+const tsBusy=l=>l.status==="working"||(tsLive(l)&&Array.isArray(l.agents)&&l.agents.some(a=>a&&a.status==="working"));   // 在工作的主会话，或在线会话下有子 agent 在工作；已结束会话下的子 agent 不算
 function tsLabel(s, b){                                                 // hub 多设备时 label 带 " · 设备名" 后缀，卡片标题去掉它
   let l=String(s.label||b); const dev=String(s.id??"").slice(b.length+1);
   return dev&&l.endsWith(" · "+dev)?l.slice(0,-(3+dev.length)):l;
 }
-function tasksumGroups(sources){                                        // Claude = app+cli，Antigravity = agy，Codex = codex；其它档位各占一张卡，有会话才出现；多设备按基础 id 累加
-  const fixed=TS_FIXED.map(g=>({key:g.key, title:g.title, col:g.col, working:0, total:0})), extra=new Map();
-  for(const s of Array.isArray(sources)?sources:[]){
-    if(!s||typeof s!=="object") continue;
-    const b=tsBase(s.id), w=tsCount(s.working), n=tsCount(s.sessions), i=TS_FIXED.findIndex(g=>g.ids.includes(b));
+function tasksumGroups(state){                                          // Claude = app+cli，Antigravity = agy，Codex = codex；其它档位各占一张卡，有会话才出现；平台内按“设备|项目名”去重，不跨平台去重
+  const st=state&&typeof state==="object"?state:{}, srcs=Array.isArray(st.sources)?st.sources:[];
+  const mk=(key,title,col)=>({key,title,col,projs:new Map()}), fixed=TS_FIXED.map(g=>mk(g.key,g.title,g.col)), extra=new Map();
+  for(const l of Array.isArray(st.leads)?st.leads:[]){
+    if(!l||typeof l!=="object") continue;
+    const src=String(l.src??""), b=tsBase(src), i=TS_FIXED.findIndex(g=>g.ids.includes(b));
+    if(!b) continue;                                                     // 没有 src 归不到平台
     let g=i>=0?fixed[i]:extra.get(b);
     if(!g){
-      if(!w&&!n) continue;
-      g={key:"x:"+b, title:tsLabel(s,b), col:b, working:0, total:0}; extra.set(b,g);
+      const s=srcs.find(x=>x&&typeof x==="object"&&tsBase(x.id)===b)||{id:b,label:b};
+      g=mk("x:"+b, tsLabel(s,b), b); extra.set(b,g);
     }
-    g.working+=w; g.total+=n;
+    const k=(src.split("@")[1]||"")+"|"+(l.project||l.title||l.name||"未命名");
+    g.projs.set(k, g.projs.get(k)||tsBusy(l));
   }
-  return fixed.concat([...extra.values()]);
+  return fixed.concat([...extra.values()]).map(g=>({key:g.key, title:g.title, col:g.col, total:g.projs.size, working:[...g.projs.values()].filter(Boolean).length}));
 }
-function tasksumHtml(sources, hours){                                   // 外来文本（档位 label）一律过 h()
-  const hh=Number(hours), win=Number.isFinite(hh)&&hh>0?Math.round(hh*10)/10:12;
-  const tip=`执行中 = 正在工作的任务数（主会话或子 agent 在工作）；总数量 = 近 ${win} 小时内的任务数`;
-  return tasksumGroups(sources).map(g=>`<div class="ts${g.working?" on":""}" data-key="${h(g.key)}" style="--tc:${h(sCol(g.col))}" title="${h(tip)}">
+function tasksumHtml(state){                                            // 外来文本（档位 label）一律过 h()；项目名只用于去重，不输出
+  const hh=Number(state&&state.hours), win=Number.isFinite(hh)&&hh>0?Math.round(hh*10)/10:12;
+  const tip=`任务 = 项目（同一设备上同名项目的会话合并）；执行中 = 有会话或子 agent 正在工作的项目数；总数量 = 近 ${win} 小时内的项目数`;
+  return tasksumGroups(state).map(g=>`<div class="ts${g.working?" on":""}" data-key="${h(g.key)}" style="--tc:${h(sCol(g.col))}" title="${h(tip)}">
     <div class="tsh"><i></i><b>${h(g.title)}</b></div>
     <div class="tsv"><span class="tsw"><span class="tsl">执行中</span> <b>${g.working}</b></span><span class="tssep">·</span><span class="tst"><span class="tsl">总数量</span> <b>${g.total}</b></span><small>近 ${win} 小时</small></div>
   </div>`).join("");
@@ -410,7 +414,7 @@ function renderSources(){
 
 function renderTasksum(){
   const el=$("tasksum"); if(!el) return;
-  patch(el,tasksumHtml(S.data.sources, S.data.hours));
+  patch(el,tasksumHtml(S.data));
 }
 
 function renderJobs(){
