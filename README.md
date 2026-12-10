@@ -20,7 +20,8 @@ hub（`server.py`）零依赖：Python 3 标准库 + 手写前端页面（`index
 
 主页面 `index.html` 自上而下：
 
-- 顶部：值班台标题、WORKING / FINISHED / STOPPED·FAILED / ONLINE 四项统计、LIVE 与时钟、FEED 跑马灯。
+- 顶部：值班台标题、WORKING / FINISHED / STOPPED·FAILED / ONLINE 四项统计、LIVE 与时钟，其下是任务统计面板，再往下是 FEED 跑马灯。
+- 任务统计面板：按平台三张卡片并排（窄屏自动换行），固定显示“Claude 任务”“Antigravity（谷歌）任务”“Codex 任务”，每张写“执行中 N · 总数量 M”和统计窗口（“近 12 小时”，随 `--hours` 变化）；没有会话的平台也显示，数字为 0。“执行中”是档位统计里的 `working`（主会话或任一子 agent 在工作的会话数），“总数量”是 `sessions`（窗口内的主会话数）。Claude = `app` + `cli`，Antigravity = `agy`，Codex = `codex`；其它档位（`ds`、`qwen`、自定义）各自单独一张卡，有会话时才出现，标题用档位显示名；多台设备推送到 hub 时，同一平台的数字按设备累加。`/classic` 在档位卡下方有同样的面板。
 - 任务栏：一台设备一行，左边是机器名与该机器的任务数 / 在忙人数，右边是这台机器上的任务标签（每个任务 = 一个主 agent 会话，显示状态点、任务名、在忙人数和子 agent 数；已结束的任务显示“已结束 · 多久前”）；标签多时可横向滚动，点击标签或按 `←` / `→` 切换下方办公室。已在 Claude App 里归档的会话会自动隐藏（见 `DECK_APP_SESSIONS_DIR`）；项目名（任务栏标签、办公室名牌、泳道）以全大写显示，下划线显示为空格，如 `Oh_My_Agent` 显示为 `OH MY AGENT`（只影响显示）。
 - 常规栏：主题（自动 / 白天 / 夜晚，自动档按服务器时间切换，6:00–18:00 为白天）、办公室版式（5 种，“龙之圣堂”见下文）；右侧“排班 · 泳道图”按钮会从办公室右侧推出泳道图抽屉；宽屏（≥ 900px）下默认打开，手动开关后按你的选择记忆。
 - 办公室：WebGL2 体素场景，只显示当前选中的任务。主管戴王冠坐课长席（标题是 CI / 运维类时去机房），子 agent 按自己的任务类型就位：编码、文档等干活的坐工位，查资料、评审、方案讨论去会议室，运维部署和 CI 去机房；最近完成的几位去休息区，其余完成的留在工位上亮“✓”气泡；每个任务最多 3 个岛、36 人（每岛 12 个子 agent）。天色默认跟随页面主题，也可单独选早上 / 中午 / 黄昏 / 夜晚（“龙之圣堂”版式固定为夜间火光，见下文）。
@@ -191,7 +192,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `id` | 档位 id，须匹配 `^[a-z0-9_-]{1,24}$` |
 | `label` | 显示名 |
 | `dir` | 该档位的配置目录，支持 `~` |
-| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”） |
+| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”）；`"codex"` 读 Codex 状态库（见下文“Codex 档位”） |
 | `entry` | 按会话 `entrypoint` 过滤：`null` 不过滤，`"x"` 等于 x，`"!x"` 不等于 x。同一目录下多个档位按列表顺序匹配，先匹配到的生效 |
 | `model_label` | 可选，强制该档位统一显示的模型名。默认不设：原样显示调用时用的模型名（transcript 的 `requestedModel`，如 `qwen-max[1m]`），旧记录没有该字段时显示 `message.model` |
 
@@ -211,10 +212,11 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `ds` | claude-ds | `~/.claude-deepseek` | 不过滤 | - |
 | `qwen` | claude-qwen | `~/.claude-qwen` | 不过滤 | - |
 | `agy` | Antigravity | `~/.gemini/antigravity` | `kind: "antigravity"`，不适用 | - |
+| `codex` | Codex | `~/.codex`（设置了环境变量 `CODEX_HOME` 时以它为准） | `kind: "codex"`，不适用 | - |
 
 新增档位后，为新 `id` 加上颜色，否则会使用默认灰色。`index.html` 需改三处：
 
-- CSS 变量 `--app` / `--cli` / `--ds` / `--qwen` 这一组，在 `:root`（夜晚）与 `:root[data-theme=light]`（白天）各有一份；
+- CSS 变量 `--app` / `--cli` / `--ds` / `--qwen` / `--agy` / `--codex` 这一组，在 `:root`（夜晚）与 `:root[data-theme=light]`（白天）各有一份；
 - 看板模块里的 `SRC_COLOR` / `SRC_HEX`；
 - 体素场景里的 `SRC_HEX`。
 
@@ -252,6 +254,16 @@ docker compose -f docker-compose.local.yml up -d --build
 Antigravity 没有进程登记，没在运行的会话一律算“已完成”。数据格式是私有的、无文档，字段解析失败时对应信息留空，不影响其它档位。`deck-push` 开启 `--redact` 时，Antigravity 的标题只用项目名，不上报子 agent 任务描述和最后动作。Linux 容器版推送暂不支持 Antigravity：compose 里 `DECK_SOURCES` 是显式列表，且 WAL 库的 `-wal`/`-shm` 单文件只读挂载在容器里行为不可靠（文件不存在时 Docker 会在宿主机建同名目录、重建后读到旧 inode），也不要挂整个目录（`daemon/` 里有本地接口的令牌）。Windows 同样尚未验证。
 
 采集是只读打开，不改会话数据，但 SQLite 打开 WAL 库时可能在 Antigravity 目录里留下空的 `-wal` 和非空的 `-shm`（共享内存索引）文件，采集器已把空 `-wal` 排除在“有活动”的判断之外。已知局限：没有进程登记，Antigravity 异常退出后残留的运行中标记会让会话一直显示为工作中；只读取最近修改的 300 条会话。
+
+### Codex 档位
+
+档位带 `"kind": "codex"` 时，只读打开 Codex 根目录（默认 `~/.codex`；使用默认目录且设置了环境变量 `CODEX_HOME` 时以它为准，档位里显式写了别的 `dir` 则以档位为准）下的 `state_5.sqlite`，只取会话标题、工作目录、时间、模型这些元数据，**不读会话内容，也不解析 rollout 文件**。local 模式（`server.py`）与推送采集器 `deck-push` 口径一致：
+
+- `threads` 表：标题依次取 `title`、`name`、`preview`、`first_user_message` 里第一个非空值（压成一行、去控制字符、最多 160 字）；项目名取 `cwd` 的最后一段目录，没有则显示 `codex`；开始时间取 `created_at_ms`，最后活动取 `updated_at_ms`（缺则 `recency_at_ms`）；已归档（`archived = 1`）的不显示；模型取 `model`。最后活动在 90 秒内视为正在工作，不在窗口内且不在工作的丢弃。
+- `thread_spawn_edges` 表与 `attached_thread_parent_id` 列：有父线程的当子 agent 挂到父会话下（子线程再派的子线程挂到最上层的主会话）；父线程不在窗口内时，子线程自己当主会话。
+- 先用 `PRAGMA table_info` 探测列，缺哪列就跳过哪个字段；库不存在、被锁或格式与预期不同时，该档位为空，不影响其它档位。
+
+Codex 没有进程登记，没在工作的会话一律算“已完成”。采集是只读打开（SQLite 打开 WAL 库时可能在 Codex 目录里留下 `-shm` 等辅助文件），只读取最近更新的 300 个线程。`deck-push` 开启 `--redact` 时，Codex 的标题只用项目名。Linux 容器版的 compose 里 `DECK_SOURCES` 是显式列表，默认不含 Codex，也没有挂载 Codex 目录。
 
 ### 主会话
 

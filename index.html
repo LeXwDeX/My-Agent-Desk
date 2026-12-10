@@ -20,7 +20,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#0c0d10; --panel:#131418; --panel2:#17181d; --line:#22242b; --line2:#2c2f37;
   --text:#ebe7df; --dim:#8b877f; --faint:#5b5852;
   --work:#ff9a3c; --idle:#e8c46a; --done:#6fcf8a; --stop:#8c93a3; --fail:#ff6b6b;
-  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8;
+  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8; --codex:#ff7aa8;
   --accent:#ffd166; --av:#1d1f25;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
@@ -29,7 +29,7 @@ const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg cla
   --bg:#f2efe8; --panel:#ffffff; --panel2:#faf8f3; --line:#e6e1d6; --line2:#d5cfc2;
   --text:#24221e; --dim:#6b665d; --faint:#9d978b;
   --work:#dd6c0b; --idle:#a47d06; --done:#23935a; --stop:#6c7484; --fail:#d63c3c;
-  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc; --agy:#12887e;
+  --app:#c4612f; --cli:#79736a; --ds:#2b74de; --qwen:#7650dc; --agy:#12887e; --codex:#d0306f;
   --accent:#f0a800; --av:#efece6;
 }
 /* ============ 原泳道看板样式（颜色全部走主题变量） ============ */
@@ -69,6 +69,18 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .stat .col{display:flex;flex-direction:column;gap:5px;flex:1;min-width:0}
 .bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;width:100%}
 .bar i{display:block;height:100%;background:var(--work);transition:width .8s ease}
+
+/* tasksum 按平台的任务统计 */
+.tasksum{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 10px;margin:0 0 12px}
+.ts{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
+.tsh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:4px;white-space:nowrap}
+.tsh i{width:8px;height:8px;border-radius:2px;background:var(--tc);flex:none;align-self:center}
+.tsh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.tsv{display:flex;align-items:baseline;gap:10px;font-size:11px;color:var(--dim);white-space:nowrap}
+.tsv b{font:700 20px var(--sans);font-variant-numeric:tabular-nums;line-height:1.1;color:var(--text)}
+.tsv .tsw b{color:var(--faint)} .ts.on .tsw b{color:var(--work)}
+.tssep{color:var(--faint)}
+.tsv small{margin-left:auto;font-size:10.5px;color:var(--dim);flex:none}
 
 /* sources */
 .sources{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
@@ -202,6 +214,7 @@ body{height:100vh;height:100dvh;display:grid;grid-template-columns:minmax(0,1fr)
 #top h1{font-size:24px;margin-top:4px}
 #top .clock{font-size:32px}
 #top .stats{margin:0}
+#top .tasksum{grid-column:1/-1;margin:2px 0 0}
 
 /* 任务栏：一台设备一行，左边机器名，右边是这台机器上的任务标签（多了横向滚动） */
 .map{padding:2px 0;min-width:0}
@@ -365,6 +378,7 @@ body.full .office{position:fixed;inset:0;z-index:50;border-radius:0;border:0}
     </div>
     <div class="clock" id="clock"></div>
   </div>
+  <section class="tasksum" id="tasksum" aria-label="任务统计"></section>
 </header>
 
 <div class="ticker"><div class="lab"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M10.25 3.5L5 8l5.25 4.5z"/></svg> FEED</div><div class="track"><div class="run" id="ticker"></div></div></div>
@@ -454,7 +468,7 @@ const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
+const SRC_HEX = {app:"#e08a5f", cli:"#8f8a80", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8", codex:"#ff7aa8"};
 const srcHex = id => SRC_HEX[String(id || "").split("@")[0]] || "#5b9dff";
 const DEV_HEX = ["#5b9dff", "#e08a5f", "#4fbf7a", "#a884ff", "#ff7aa8", "#3cc3b8", "#f0a35e", "#7aa2ff"];
 const JOB_HEX = ["#ff9a3c", "#5b9dff", "#4fbf7a", "#a884ff", "#e8b84a", "#3cc3b8", "#ff7aa8", "#8cc152", "#f08a4b", "#7aa2ff"];
@@ -2791,8 +2805,8 @@ function projLabel(n){ return String(n).replace(/_+/g, " ").trim().toUpperCase()
 /* 原泳道看板（顶部统计 / 档位 / 排班泳道 / 日志 / 跑马灯），包成模块以免与体素场景的全局名冲突 */
 const Deck = (() => {
 const $ = id => document.getElementById(id);
-const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)"};
-const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
+const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)", codex:"var(--codex)"};
+const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8", codex:"#ff7aa8"};
 const JOB_PALETTE = ["#ff9a3c","#5b9dff","#6fcf8a","#a884ff","#e8c46a","#4fd1c5","#ff7aa8","#9ccc65","#f0a35e","#7aa2ff"];
 const KIND_LABEL = {on:"ON DUTY", finished:"FINISHED", done:"DONE", stopped:"STOPPED", failed:"FAILED"};
 const ST_LABEL = {working:"WORKING", idle:"IDLE", finished:IC.check+" FINISHED", done:IC.check+" DONE", stopped:IC.stop+" STOPPED", failed:IC.close+" FAILED"};
@@ -2846,6 +2860,38 @@ function now(){return Date.now()+S.skew}
 function dur(ms){ms=Math.max(0,ms);const s=Math.round(ms/1000);if(s<60)return s+"s";const m=Math.floor(s/60);if(m<60)return m+"m "+String(s%60).padStart(2,"0")+"s";return Math.floor(m/60)+"h "+String(m%60).padStart(2,"0")+"m"}
 function ago(t){const s=Math.round((now()-t)/1000);if(s<60)return s+"s 前";const m=Math.round(s/60);if(m<120)return m+"m 前";return Math.round(m/60)+"h 前"}
 function hm(t,sec){const d=new Date(t);const p=n=>String(n).padStart(2,"0");return p(d.getHours())+":"+p(d.getMinutes())+(sec?":"+p(d.getSeconds()):"")}
+
+// <tasksum> 按平台的任务统计（纯函数，不碰 DOM）：数据来自 state.sources，分组按去掉 @设备 后缀的基础 id；“执行中”= source.working，“总数量”= source.sessions（看板现有口径）
+const TS_FIXED=[{key:"claude",title:"Claude 任务",ids:["app","cli"],col:"app"},{key:"agy",title:"Antigravity（谷歌）任务",ids:["agy"],col:"agy"},{key:"codex",title:"Codex 任务",ids:["codex"],col:"codex"}];   // 三个平台一直显示，没有会话也是 0
+const tsCount=v=>typeof v==="number"&&Number.isFinite(v)&&v>0?Math.floor(v):0;
+const tsBase=id=>String(id??"").split("@")[0];
+function tsLabel(s, b){                                                 // hub 多设备时 label 带 " · 设备名" 后缀，卡片标题去掉它
+  let l=String(s.label||b); const dev=String(s.id??"").slice(b.length+1);
+  return dev&&l.endsWith(" · "+dev)?l.slice(0,-(3+dev.length)):l;
+}
+function tasksumGroups(sources){                                        // Claude = app+cli，Antigravity = agy，Codex = codex；其它档位各占一张卡，有会话才出现；多设备按基础 id 累加
+  const fixed=TS_FIXED.map(g=>({key:g.key, title:g.title, col:g.col, working:0, total:0})), extra=new Map();
+  for(const s of Array.isArray(sources)?sources:[]){
+    if(!s||typeof s!=="object") continue;
+    const b=tsBase(s.id), w=tsCount(s.working), n=tsCount(s.sessions), i=TS_FIXED.findIndex(g=>g.ids.includes(b));
+    let g=i>=0?fixed[i]:extra.get(b);
+    if(!g){
+      if(!w&&!n) continue;
+      g={key:"x:"+b, title:tsLabel(s,b), col:b, working:0, total:0}; extra.set(b,g);
+    }
+    g.working+=w; g.total+=n;
+  }
+  return fixed.concat([...extra.values()]);
+}
+function tasksumHtml(sources, hours){                                   // 外来文本（档位 label）一律过 h()
+  const hh=Number(hours), win=Number.isFinite(hh)&&hh>0?Math.round(hh*10)/10:12;
+  const tip=`执行中 = 正在工作的任务数（主会话或子 agent 在工作）；总数量 = 近 ${win} 小时内的任务数`;
+  return tasksumGroups(sources).map(g=>`<div class="ts${g.working?" on":""}" data-key="${h(g.key)}" style="--tc:${h(sCol(g.col))}" title="${h(tip)}">
+    <div class="tsh"><i></i><b>${h(g.title)}</b></div>
+    <div class="tsv"><span class="tsw"><span class="tsl">执行中</span> <b>${g.working}</b></span><span class="tssep">·</span><span class="tst"><span class="tsl">总数量</span> <b>${g.total}</b></span><small>近 ${win} 小时</small></div>
+  </div>`).join("");
+}
+// </tasksum>
 
 /* 像素头像：按 id 生成 8x8 左右对称小人，颜色由哈希决定 */
 const AV_CACHE = new Map();
@@ -2921,6 +2967,11 @@ function renderSources(){
       <span class="nm">${h(s.label)}</span>
       <span class="meta">${s.working?`<em>${s.working} 工作</em> · `:""}${s.online}/${s.sessions} 在线${s.agents?` · ${s.agents} 子`:""}</span>
     </button>`).join(""));
+}
+
+function renderTasksum(){
+  const el=$("tasksum"); if(!el) return;
+  patch(el,tasksumHtml(S.data.sources, S.data.hours));
 }
 
 function renderJobs(){
@@ -3107,7 +3158,7 @@ addEventListener("keydown", e => { if(e.key==="Escape" && S.pinReply!=null){ S.p
 function render(){
   if(!S.data) return;
   patch($("eyebrow"),`AGENT DECK · <span style="text-transform:none;color:var(--text)">${h(S.data.host)}</span> · 值班台`);
-  renderStats(); renderSources(); renderJobs(); renderAxis(); renderLanes(); renderLog();
+  renderStats(); renderSources(); renderTasksum(); renderJobs(); renderAxis(); renderLanes(); renderLog();
   if(API.onRender) API.onRender();
   rtShow();
 }
