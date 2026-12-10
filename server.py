@@ -26,7 +26,7 @@ import sys  # noqa: E402
 if not sys.path or sys.path[0] != str(HERE):
     sys.path.insert(0, str(HERE))
 import antigravity  # noqa: E402  Antigravity 会话采集（只读 ~/.gemini/antigravity）
-import quota  # noqa: E402  订阅用量（Claude / Codex / Antigravity 的限额窗口）
+import codex  # noqa: E402  Codex 会话采集（只读 ~/.codex/state_5.sqlite）
 
 # 档位定义：id、显示名、配置目录、入口过滤（None = 不过滤）、model_label（可选：强制该档位统一显示的模型名；
 # 默认不设，显示调用时用的模型名（transcript 的 requestedModel），原样显示）
@@ -36,9 +36,19 @@ DEFAULT_SOURCES = [
     {"id": "ds", "label": "claude-ds", "dir": "~/.claude-deepseek", "entry": None},
     {"id": "qwen", "label": "claude-qwen", "dir": "~/.claude-qwen", "entry": None},
     {"id": "agy", "label": "Antigravity", "dir": "~/.gemini/antigravity", "kind": "antigravity"},
-    {"id": "codex", "label": "Codex", "dir": "~/.codex", "kind": "codex"},  # 只采订阅用量，不采会话
+    {"id": "codex", "label": "Codex", "dir": "~/.codex", "kind": "codex"},
 ]
-_AGY_ERR: dict[str, str] = {}  # Antigravity 档位上一次的读取错误（按档位 id），只用于去重日志
+DB_KINDS = {  # 读私有 SQLite 的档位类型 → 采集函数(档位, horizon)，返回主会话列表（含 agents），结构见 antigravity.collect
+    "antigravity": lambda s, horizon: antigravity.collect(Path(os.path.expanduser(s["dir"])), horizon),
+    "codex": lambda s, horizon: codex.collect(codex.root_of(s["dir"]), horizon),
+}
+_DB_ERR: dict[str, str] = {}  # 这类档位上一次的读取错误（按档位 id），只用于去重日志
+
+
+def db_kind(s: dict) -> str | None:
+    """档位属于 DB_KINDS 时返回 kind；自定义档位里 kind 写成列表 / 对象等不可哈希值时按普通 Claude 档位处理，不让 scan 抛 TypeError。"""
+    k = s.get("kind")
+    return k if isinstance(k, str) and k in DB_KINDS else None
 
 LIVE_SECS = 90  # 记录文件在这段时间内有写入，视为仍在工作
 HEAD_BYTES = 96 * 1024
@@ -416,23 +426,6 @@ def entry_match(rule, entry) -> bool:
 DEVICE_NAME = os.environ.get("DECK_NAME") or os.uname().nodename.split(".")[0]
 
 
-_QUOTA_ERR: list[str] = []
-
-
-def collect_quotas(sources: list[dict], now_ms: int) -> list[dict]:
-    """订阅用量；任何异常只让这一项为空（同一个错误只打印一次），不影响会话采集。"""
-    try:
-        out = quota.collect(sources, now_ms)
-        _QUOTA_ERR.clear()
-        return out
-    except Exception as e:  # noqa: BLE001
-        msg = type(e).__name__
-        if _QUOTA_ERR != [msg]:
-            _QUOTA_ERR[:] = [msg]
-            print(f"订阅用量采集失败（{msg}），本轮不上报用量", flush=True)
-        return []
-
-
 def scan(sources: list[dict], hours: float) -> dict:
     now = int(time.time() * 1000)
     horizon = time.time() - hours * 3600
@@ -442,8 +435,8 @@ def scan(sources: list[dict], hours: float) -> dict:
 
     by_dir: dict[str, list[dict]] = {}
     for s in sources:
-        if s.get("kind") in ("antigravity", "codex"):
-            continue  # antigravity 数据格式不同，下面单独处理；codex 只采订阅用量
+        if db_kind(s):
+            continue  # 数据格式不同，下面单独处理
         by_dir.setdefault(s["dir"], []).append(s)
 
     for dir_, srcs in by_dir.items():
@@ -575,16 +568,16 @@ def scan(sources: list[dict], hours: float) -> dict:
                     ss["working"] += 1
 
     for s in sources:
-        if s.get("kind") != "antigravity":
+        if not db_kind(s):
             continue
         ss = src_stats[s["id"]] = {"id": s["id"], "label": s["label"], "dir": s["dir"], "online": 0, "working": 0, "sessions": 0, "agents": 0}
         try:  # 私有格式，解析出意外只让本档位为空，不拖垮整个 scan
-            convs = antigravity.collect(Path(os.path.expanduser(s["dir"])), horizon)
-            _AGY_ERR.pop(s["id"], None)
+            convs = DB_KINDS[s["kind"]](s, horizon)
+            _DB_ERR.pop(s["id"], None)
         except Exception as e:  # noqa: BLE001
-            if _AGY_ERR.get(s["id"]) != repr(e):  # 同一错误只打印一次，免得每 2 秒刷屏
-                _AGY_ERR[s["id"]] = repr(e)
-                print(f"Antigravity 档位 {s['id']} 读取失败：{e!r}", flush=True)
+            if _DB_ERR.get(s["id"]) != repr(e):  # 同一错误只打印一次，免得每 2 秒刷屏
+                _DB_ERR[s["id"]] = repr(e)
+                print(f"{s['kind']} 档位 {s['id']} 读取失败：{e!r}", flush=True)
             convs = []
         for c in convs:
             lead = {
@@ -610,7 +603,7 @@ def scan(sources: list[dict], hours: float) -> dict:
             lead["agents"].sort(key=lambda a: (a["status"] != "working", -a["last"]))
             lb = {"src": s["id"], "lid": c["id"], "aid": None, "who": None, "job": "lead", "task": lead["title"]}
             events.append({**lb, "at": lead["start"], "kind": "on"})
-            if lead["status"] == "idle":  # Antigravity 没有会话登记，不在运行就当作已完成
+            if lead["status"] == "idle":  # Antigravity / Codex 没有会话登记，不在运行就当作已完成
                 lead["status"] = "done"
             if lead["status"] in ("done", "stopped"):
                 events.append({**lb, "at": lead["last"], "kind": lead["status"]})
@@ -654,7 +647,6 @@ def scan(sources: list[dict], hours: float) -> dict:
         "sources": list(src_stats.values()),
         "leads": leads,
         "events": events[:400],
-        "quotas": collect_quotas(sources, now),
     }
 
 
@@ -927,31 +919,6 @@ def _id(v):
     return re.sub(r"[^A-Za-z0-9_-]", "", v)[:64] if isinstance(v, str) else ""
 
 
-MAX_QUOTAS = 8
-MAX_WINDOWS = 8
-
-
-def _pct(v):
-    # abs 上限：超大整数 float() 会抛 OverflowError，让整份推送被拒
-    return round(max(0.0, min(float(v), 1000.0)), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e15 else None
-
-
-def sanitize_quotas(v) -> list[dict]:
-    out = []
-    for q in _list(v, MAX_QUOTAS):
-        if not (isinstance(q, dict) and isinstance(q.get("id"), str) and SRC_ID_RE.match(q["id"]) and _i(q.get("at"))):
-            continue
-        wins = []
-        for w in _list(q.get("windows"), MAX_WINDOWS):
-            if isinstance(w, dict) and isinstance(w.get("key"), str):
-                wins.append({"key": _s(w["key"], 24) or "?", "label": _s(w.get("label"), 24) or "?", "used": _pct(w.get("used")),
-                             "resets_at": _i(w.get("resets_at")), "est": bool(w.get("est"))})
-        if wins:
-            out.append({"id": q["id"], "label": _s(q.get("label"), 40) or q["id"], "plan": _s(q.get("plan"), 40),
-                        "at": _i(q["at"]), "windows": wins})
-    return out
-
-
 def sanitize(state: dict) -> dict:
     if not isinstance(state, dict):
         raise ValueError("state 必须是对象")
@@ -990,7 +957,7 @@ def sanitize(state: dict) -> dict:
     hours = state.get("hours")
     return {"now": _i(state.get("now")) or int(time.time() * 1000),
             "hours": float(hours) if isinstance(hours, (int, float)) and 0 < hours <= 168 else 12.0,
-            "sources": srcs, "leads": leads, "events": events, "quotas": sanitize_quotas(state.get("quotas"))}
+            "sources": srcs, "leads": leads, "events": events}
 
 
 class Hub:
@@ -1026,8 +993,6 @@ class Hub:
                     a["last"] += off
             for e in clean["events"]:
                 e["at"] += off
-            for q in clean["quotas"]:
-                q["at"] += off
         with self.lock:
             self.devices[device] = {"state": clean, "at": time.time(), "skew": off}
             while len(self.devices) > MAX_DEVICES:  # 防止被灌入大量设备名
@@ -1040,7 +1005,7 @@ class Hub:
         with self.lock:
             live = {k: v for k, v in self.devices.items() if now - v["at"] <= self.ttl}
         multi = len(live) > 1  # 只影响显示标签；id 一律带 @设备，保证前端显隐状态稳定
-        out = {"now": int(now * 1000), "hours": 12.0, "sources": [], "leads": [], "events": [], "quotas": [],
+        out = {"now": int(now * 1000), "hours": 12.0, "sources": [], "leads": [], "events": [],
                "avatars": avatar_names(), "devices": [{"name": k, "age": round(now - v["at"], 1)} for k, v in sorted(live.items())]}
         for dev, v in sorted(live.items()):
             st = v["state"]
@@ -1048,8 +1013,6 @@ class Hub:
             ren = lambda sid, dev=dev: f"{sid}@{dev}"  # noqa: E731
             for x in st["sources"]:
                 out["sources"].append({**x, "id": ren(x["id"]), "label": f"{x['label']} · {dev}" if multi else x["label"]})
-            for q in st["quotas"]:
-                out["quotas"].append({**q, "id": ren(q["id"]), "label": f"{q['label']} · {dev}" if multi else q["label"]})
             out["leads"] += [{**l, "src": ren(l["src"])} for l in st["leads"]]
             out["events"] += [{**e, "src": ren(e["src"])} for e in st["events"]]
         order = {"working": 0, "idle": 1, "stopped": 2, "done": 3}

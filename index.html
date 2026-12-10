@@ -70,26 +70,17 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;width:100%}
 .bar i{display:block;height:100%;background:var(--work);transition:width .8s ease}
 
-/* quota 订阅用量 */
-.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 10px;margin:0 0 12px}
-.quota[hidden]{display:none}
-.qd{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
-.qh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:5px;min-height:16px;white-space:nowrap}
-.qh i{width:8px;height:8px;border-radius:2px;background:var(--qc);flex:none;align-self:center}
-.qh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
-.qh small{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;min-width:0}
-.qh em{margin-left:auto;font-style:normal;font-size:10.5px;color:var(--idle);flex:none}
-.qw{display:grid;grid-template-columns:5.2em minmax(40px,1fr) auto;align-items:center;gap:0 10px;padding:2px 0;font-size:11px}
-.qn{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qbar{height:5px;background:var(--line);border-radius:3px;overflow:hidden}
-.qbar i{display:block;height:100%;background:var(--done);border-radius:3px;transition:width .8s ease}
-.qw.warn .qbar i{background:var(--work)} .qw.crit .qbar i{background:var(--fail)}
-.qt{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
-.qt b{font-weight:700;color:var(--text)}
-.qw.warn .qt b{color:var(--work)} .qw.crit .qt b{color:var(--fail)} .qw.na .qt b{color:var(--faint)}
-.qw.exp .qt{color:var(--faint)}
-.qw.sp{visibility:hidden}
-.qd.stale .qbar{opacity:.35} .qd.stale .qt b{opacity:.6}
+/* tasksum 按平台的任务统计 */
+.tasksum{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 10px;margin:0 0 12px}
+.ts{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
+.tsh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:4px;white-space:nowrap}
+.tsh i{width:8px;height:8px;border-radius:2px;background:var(--tc);flex:none;align-self:center}
+.tsh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.tsv{display:flex;align-items:baseline;gap:10px;font-size:11px;color:var(--dim);white-space:nowrap}
+.tsv b{font:700 20px var(--sans);font-variant-numeric:tabular-nums;line-height:1.1;color:var(--text)}
+.tsv .tsw b{color:var(--faint)} .ts.on .tsw b{color:var(--work)}
+.tssep{color:var(--faint)}
+.tsv small{margin-left:auto;font-size:10.5px;color:var(--dim);flex:none}
 
 /* sources */
 .sources{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
@@ -223,7 +214,7 @@ body{height:100vh;height:100dvh;display:grid;grid-template-columns:minmax(0,1fr)
 #top h1{font-size:24px;margin-top:4px}
 #top .clock{font-size:32px}
 #top .stats{margin:0}
-#top .quota{grid-column:1/-1;margin:2px 0 0}
+#top .tasksum{grid-column:1/-1;margin:2px 0 0}
 
 /* 任务栏：一台设备一行，左边机器名，右边是这台机器上的任务标签（多了横向滚动） */
 .map{padding:2px 0;min-width:0}
@@ -387,7 +378,7 @@ body.full .office{position:fixed;inset:0;z-index:50;border-radius:0;border:0}
     </div>
     <div class="clock" id="clock"></div>
   </div>
-  <section class="quota" id="quota" hidden aria-label="订阅用量"></section>
+  <section class="tasksum" id="tasksum" aria-label="任务统计"></section>
 </header>
 
 <div class="ticker"><div class="lab"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M10.25 3.5L5 8l5.25 4.5z"/></svg> FEED</div><div class="track"><div class="run" id="ticker"></div></div></div>
@@ -2870,57 +2861,37 @@ function dur(ms){ms=Math.max(0,ms);const s=Math.round(ms/1000);if(s<60)return s+
 function ago(t){const s=Math.round((now()-t)/1000);if(s<60)return s+"s 前";const m=Math.round(s/60);if(m<120)return m+"m 前";return Math.round(m/60)+"h 前"}
 function hm(t,sec){const d=new Date(t);const p=n=>String(n).padStart(2,"0");return p(d.getHours())+":"+p(d.getMinutes())+(sec?":"+p(d.getSeconds()):"")}
 
-// <quota> 订阅用量（纯函数，不碰 DOM）：重置时间一律用后端给的 resets_at（毫秒），页面不写死任何重置点
-const QUOTA_STALE_MS=15*60e3, QUOTA_FAR_MS=48*3600e3, QUOTA_DAYS=["周日","周一","周二","周三","周四","周五","周六"];
-const quotaNum=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
-function quotaPct(used){ const n=quotaNum(used); return n==null?null:Math.max(0,Math.min(100,Math.round(n))) }   // 已用 %，取整到 0~100；未知 → null
-function quotaLevel(pct){ return pct==null?"na":pct>=95?"crit":pct>=80?"warn":"ok" }                          // ≥95 危险，≥80 警示
-const quotaGrp=q=>{ const b=String(q&&typeof q==="object"?q.id??"":"").split("@")[0]; return b==="codex"?0:b==="agy"?1:2 };   // 0 Codex | 1 Antigravity | 2 Claude（其余档位）
-function quotaSort(list){                                               // 卡片固定为 Codex | Antigravity | Claude；组内保持原顺序（基础 id = 去掉 @设备 后缀）
-  if(!Array.isArray(list)) return list;
-  return list.map((q,i)=>[quotaGrp(q),i,q]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
+// <tasksum> 按平台的任务统计（纯函数，不碰 DOM）：数据来自 state.sources，分组按去掉 @设备 后缀的基础 id；“执行中”= source.working，“总数量”= source.sessions（看板现有口径）
+const TS_FIXED=[{key:"claude",title:"Claude 任务",ids:["app","cli"],col:"app"},{key:"agy",title:"Antigravity（谷歌）任务",ids:["agy"],col:"agy"},{key:"codex",title:"Codex 任务",ids:["codex"],col:"codex"}];   // 三个平台一直显示，没有会话也是 0
+const tsCount=v=>typeof v==="number"&&Number.isFinite(v)&&v>0?Math.floor(v):0;
+const tsBase=id=>String(id??"").split("@")[0];
+function tsLabel(s, b){                                                 // hub 多设备时 label 带 " · 设备名" 后缀，卡片标题去掉它
+  let l=String(s.label||b); const dev=String(s.id??"").slice(b.length+1);
+  return dev&&l.endsWith(" · "+dev)?l.slice(0,-(3+dev.length)):l;
 }
-function quotaFill(list){                                               // 有订阅数据但没有 Claude 卡片时补一张“无最新数据”的占位（Claude 只有 7 天窗口）；不改入参
-  if(!Array.isArray(list)||!list.length||list.some(q=>q&&typeof q==="object"&&quotaGrp(q)===2)) return list;
-  return list.concat([{id:"app", label:"Claude", at:null, windows:[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}, {key:"seven_day_fable", label:"Fable 5", used:null, resets_at:null, est:true}]}]);
+function tasksumGroups(sources){                                        // Claude = app+cli，Antigravity = agy，Codex = codex；其它档位各占一张卡，有会话才出现；多设备按基础 id 累加
+  const fixed=TS_FIXED.map(g=>({key:g.key, title:g.title, col:g.col, working:0, total:0})), extra=new Map();
+  for(const s of Array.isArray(sources)?sources:[]){
+    if(!s||typeof s!=="object") continue;
+    const b=tsBase(s.id), w=tsCount(s.working), n=tsCount(s.sessions), i=TS_FIXED.findIndex(g=>g.ids.includes(b));
+    let g=i>=0?fixed[i]:extra.get(b);
+    if(!g){
+      if(!w&&!n) continue;
+      g={key:"x:"+b, title:tsLabel(s,b), col:b, working:0, total:0}; extra.set(b,g);
+    }
+    g.working+=w; g.total+=n;
+  }
+  return fixed.concat([...extra.values()]);
 }
-function quotaReset(at, now, est, used){                                // 重置倒计时文案；est = 按窗口长度顺延推算的重置点，前面标“约”
-  const t=quotaNum(at); if(t==null) return est?(used===0?"窗口未开始":"无最新数据"):"";   // est 且无重置点：用量未知 = 无最新数据；用量恰为 0 是旧数据（过期曾记 0）= 窗口未开始
-  const d=t-now, pre=est?"约 ":"";
-  if(d<=0) return "已过重置时间";
-  if(d>QUOTA_FAR_MS){ const x=new Date(t), p=n=>String(n).padStart(2,"0"); return pre+(d>6*864e5?(x.getMonth()+1)+"/"+x.getDate()+" ":"")+QUOTA_DAYS[x.getDay()]+" "+p(x.getHours())+":"+p(x.getMinutes())+" 重置" }   // 6 天以上带上日期，免得看成本周
-  const m=Math.floor(d/60e3);
-  if(m<1) return pre+"不到 1 分钟后重置";
-  if(m<60) return pre+m+" 分后重置";
-  return pre+Math.floor(m/60)+" 小时"+(m%60?" "+m%60+" 分":"")+"后重置";
+function tasksumHtml(sources, hours){                                   // 外来文本（档位 label）一律过 h()
+  const hh=Number(hours), win=Number.isFinite(hh)&&hh>0?Math.round(hh*10)/10:12;
+  const tip=`执行中 = 正在工作的任务数（主会话或子 agent 在工作）；总数量 = 近 ${win} 小时内的任务数`;
+  return tasksumGroups(sources).map(g=>`<div class="ts${g.working?" on":""}" data-key="${h(g.key)}" style="--tc:${h(sCol(g.col))}" title="${h(tip)}">
+    <div class="tsh"><i></i><b>${h(g.title)}</b></div>
+    <div class="tsv"><span class="tsw"><span class="tsl">执行中</span> <b>${g.working}</b></span><span class="tssep">·</span><span class="tst"><span class="tsl">总数量</span> <b>${g.total}</b></span><small>近 ${win} 小时</small></div>
+  </div>`).join("");
 }
-function quotaAge(at, now){                                             // 快照超过 15 分钟算陈旧，返回“x 小时前的数据”；新鲜或未知返回 ""
-  const t=quotaNum(at); if(t==null||now-t<=QUOTA_STALE_MS) return "";
-  const m=Math.floor((now-t)/60e3);
-  if(m<60) return m+" 分钟前的数据";
-  const hh=Math.floor(m/60);
-  return hh<48 ? hh+" 小时前的数据" : Math.floor(hh/24)+" 天前的数据";
-}
-function quotaWin(w, now){
-  w=w&&typeof w==="object"?w:{};
-  const pct=quotaPct(w.used), t=quotaNum(w.resets_at);
-  return {label:String(w.label??w.key??""), pct, left:pct==null?null:100-pct, level:quotaLevel(pct), used:quotaNum(w.used),
-    expired:t!=null&&t<=now, reset:quotaReset(w.resets_at, now, !!w.est, quotaNum(w.used))};
-}
-function quotaHtml(list, now){                                          // 外来文本一律过 h()；无数据返回 ""
-  if(!Array.isArray(list)) return "";
-  return list.map((q,i)=>{
-    if(!q||typeof q!=="object") return "";
-    const cl=quotaGrp(q)===2, src=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(cl&&w&&w.key==="five_hour"));   // Claude 只显示 7 天，不显示 5 小时
-    const wins=(cl&&!src.length?[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
-    const age=quotaAge(q.at, now);
-    return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
-      <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>
-      ${quotaGrp(q)===2&&wins.length===1?`<div class="qw sp" aria-hidden="true"><span class="qn">天</span><span class="qbar"></span><span class="qt"><b>剩</b></span></div>`:""}${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}
-    </div>`;
-  }).join("");
-}
-// </quota>
+// </tasksum>
 
 /* 像素头像：按 id 生成 8x8 左右对称小人，颜色由哈希决定 */
 const AV_CACHE = new Map();
@@ -2998,10 +2969,9 @@ function renderSources(){
     </button>`).join(""));
 }
 
-function renderQuota(){
-  const el=$("quota"); if(!el) return;
-  const html=quotaHtml(quotaSort(quotaFill(S.data.quotas)), now());
-  el.hidden=!html; patch(el,html);
+function renderTasksum(){
+  const el=$("tasksum"); if(!el) return;
+  patch(el,tasksumHtml(S.data.sources, S.data.hours));
 }
 
 function renderJobs(){
@@ -3188,7 +3158,7 @@ addEventListener("keydown", e => { if(e.key==="Escape" && S.pinReply!=null){ S.p
 function render(){
   if(!S.data) return;
   patch($("eyebrow"),`AGENT DECK · <span style="text-transform:none;color:var(--text)">${h(S.data.host)}</span> · 值班台`);
-  renderStats(); renderQuota(); renderSources(); renderJobs(); renderAxis(); renderLanes(); renderLog();
+  renderStats(); renderSources(); renderTasksum(); renderJobs(); renderAxis(); renderLanes(); renderLog();
   if(API.onRender) API.onRender();
   rtShow();
 }

@@ -20,7 +20,8 @@ hub（`server.py`）零依赖：Python 3 标准库 + 手写前端页面（`index
 
 主页面 `index.html` 自上而下：
 
-- 顶部：值班台标题、WORKING / FINISHED / STOPPED·FAILED / ONLINE 四项统计、LIVE 与时钟、FEED 跑马灯。
+- 顶部：值班台标题、WORKING / FINISHED / STOPPED·FAILED / ONLINE 四项统计、LIVE 与时钟，其下是任务统计面板，再往下是 FEED 跑马灯。
+- 任务统计面板：按平台三张卡片并排（窄屏自动换行），固定显示“Claude 任务”“Antigravity（谷歌）任务”“Codex 任务”，每张写“执行中 N · 总数量 M”和统计窗口（“近 12 小时”，随 `--hours` 变化）；没有会话的平台也显示，数字为 0。“执行中”是档位统计里的 `working`（主会话或任一子 agent 在工作的会话数），“总数量”是 `sessions`（窗口内的主会话数）。Claude = `app` + `cli`，Antigravity = `agy`，Codex = `codex`；其它档位（`ds`、`qwen`、自定义）各自单独一张卡，有会话时才出现，标题用档位显示名；多台设备推送到 hub 时，同一平台的数字按设备累加。`/classic` 在档位卡下方有同样的面板。
 - 任务栏：一台设备一行，左边是机器名与该机器的任务数 / 在忙人数，右边是这台机器上的任务标签（每个任务 = 一个主 agent 会话，显示状态点、任务名、在忙人数和子 agent 数；已结束的任务显示“已结束 · 多久前”）；标签多时可横向滚动，点击标签或按 `←` / `→` 切换下方办公室。已在 Claude App 里归档的会话会自动隐藏（见 `DECK_APP_SESSIONS_DIR`）；项目名（任务栏标签、办公室名牌、泳道）以全大写显示，下划线显示为空格，如 `Oh_My_Agent` 显示为 `OH MY AGENT`（只影响显示）。
 - 常规栏：主题（自动 / 白天 / 夜晚，自动档按服务器时间切换，6:00–18:00 为白天）、办公室版式（5 种，“龙之圣堂”见下文）；右侧“排班 · 泳道图”按钮会从办公室右侧推出泳道图抽屉；宽屏（≥ 900px）下默认打开，手动开关后按你的选择记忆。
 - 办公室：WebGL2 体素场景，只显示当前选中的任务。主管戴王冠坐课长席（标题是 CI / 运维类时去机房），子 agent 按自己的任务类型就位：编码、文档等干活的坐工位，查资料、评审、方案讨论去会议室，运维部署和 CI 去机房；最近完成的几位去休息区，其余完成的留在工位上亮“✓”气泡；每个任务最多 3 个岛、36 人（每岛 12 个子 agent）。天色默认跟随页面主题，也可单独选早上 / 中午 / 黄昏 / 夜晚（“龙之圣堂”版式固定为夜间火光，见下文）。
@@ -191,7 +192,7 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `id` | 档位 id，须匹配 `^[a-z0-9_-]{1,24}$` |
 | `label` | 显示名 |
 | `dir` | 该档位的配置目录，支持 `~` |
-| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”）；`"codex"` 只采 Codex 的订阅用量，不采会话（见下文“订阅用量”） |
+| `kind` | 可选，档位类型。缺省按 Claude Code 目录结构扫描；`"antigravity"` 读 Antigravity 数据目录（见下文“Antigravity 档位”）；`"codex"` 读 Codex 状态库（见下文“Codex 档位”） |
 | `entry` | 按会话 `entrypoint` 过滤：`null` 不过滤，`"x"` 等于 x，`"!x"` 不等于 x。同一目录下多个档位按列表顺序匹配，先匹配到的生效 |
 | `model_label` | 可选，强制该档位统一显示的模型名。默认不设：原样显示调用时用的模型名（transcript 的 `requestedModel`，如 `qwen-max[1m]`），旧记录没有该字段时显示 `message.model` |
 
@@ -211,11 +212,11 @@ docker compose -f deploy/linux/docker-compose.push.yml up -d --build
 | `ds` | claude-ds | `~/.claude-deepseek` | 不过滤 | - |
 | `qwen` | claude-qwen | `~/.claude-qwen` | 不过滤 | - |
 | `agy` | Antigravity | `~/.gemini/antigravity` | `kind: "antigravity"`，不适用 | - |
-| `codex` | Codex | `~/.codex` | `kind: "codex"`，只采用量，不适用 | - |
+| `codex` | Codex | `~/.codex`（设置了环境变量 `CODEX_HOME` 时以它为准） | `kind: "codex"`，不适用 | - |
 
 新增档位后，为新 `id` 加上颜色，否则会使用默认灰色。`index.html` 需改三处：
 
-- CSS 变量 `--app` / `--cli` / `--ds` / `--qwen` 这一组，在 `:root`（夜晚）与 `:root[data-theme=light]`（白天）各有一份；
+- CSS 变量 `--app` / `--cli` / `--ds` / `--qwen` / `--agy` / `--codex` 这一组，在 `:root`（夜晚）与 `:root[data-theme=light]`（白天）各有一份；
 - 看板模块里的 `SRC_COLOR` / `SRC_HEX`；
 - 体素场景里的 `SRC_HEX`。
 
@@ -254,22 +255,15 @@ Antigravity 没有进程登记，没在运行的会话一律算“已完成”�
 
 采集是只读打开，不改会话数据，但 SQLite 打开 WAL 库时可能在 Antigravity 目录里留下空的 `-wal` 和非空的 `-shm`（共享内存索引）文件，采集器已把空 `-wal` 排除在“有活动”的判断之外。已知局限：没有进程登记，Antigravity 异常退出后残留的运行中标记会让会话一直显示为工作中；只读取最近修改的 300 条会话。
 
-### 订阅用量
+### Codex 档位
 
-顶部统计区下方显示各订阅的限额窗口（已用/剩余百分比、重置倒计时），`server.py` 与 `deck-push` 口径一致，输出 `state.quotas`：
+档位带 `"kind": "codex"` 时，只读打开 Codex 根目录（默认 `~/.codex`；使用默认目录且设置了环境变量 `CODEX_HOME` 时以它为准，档位里显式写了别的 `dir` 则以档位为准）下的 `state_5.sqlite`，只读线程名、工作目录、时间、模型这些元数据，**标题取用户明确设置的线程名（`name` 列），没有就显示项目名；不读 `title`、`preview`、`first_user_message` 等可能含对话原文的列（Codex 会把用户第一条消息写进 `title`），也不读 rollout 文件**。local 模式（`server.py`）与推送采集器 `deck-push` 口径一致：
 
-```json
-{"id": "codex", "label": "Codex", "plan": "plus", "at": 1796000000000,
- "windows": [{"key": "primary", "label": "5 小时", "used": 30.0, "resets_at": 1796003600000, "est": false}]}
-```
+- `threads` 表：标题取 `name`（压成一行、去控制字符、最多 160 字），为空时显示项目名；项目名取 `cwd` 的最后一段目录，没有则显示 `codex`；开始时间取 `created_at_ms`，最后活动取 `updated_at_ms`（缺则 `recency_at_ms`）；已归档（`archived = 1`）的不显示；模型取 `model`。最后活动在 90 秒内视为正在工作，不在窗口内且不在工作的丢弃。
+- `thread_spawn_edges` 表与 `attached_thread_parent_id` 列：有父线程的当子 agent 挂到父会话下（子线程再派的子线程挂到最上层的主会话）；父线程不在窗口内时，子线程自己当主会话。
+- 先用 `PRAGMA table_info` 探测列，缺哪列就跳过哪个字段；库不存在、被锁或格式与预期不同时，该档位为空，不影响其它档位。
 
-| 订阅 | 数据来源 | 说明 |
-| --- | --- | --- |
-| Claude | Claude Code 的 statusLine 把 stdin 里的 `rate_limits`（5 小时 / 7 天窗口）写到 `<配置目录>/agent-deck-rate-limits.json` | 只对 Claude.ai 订阅账号有效，且要等会话收到第一次 API 响应后才有数据。`deploy/claude-statusline-capture.py install` 配置 `settings.json` 的 `statusLine`（已有 statusLine 时串联保留原命令，原配置备份在 `settings.json.bak-agent-deck`），`uninstall` 还原；macOS 的 `install-push.sh` 会自动执行 install <br>**Claude App（桌面应用）不执行 statusLine**：用定时任务调用应用内的用量查询，把结果交给 `deploy/claude-usage-write.py`（stdin 传查询返回的 JSON）写同一个文件；认 `Weekly · all models` → 「通用」、`Weekly · Fable` → 「Fable 5」（卡片上 Claude 只显示周额度，不显示 5 小时），所有窗口都已 100% 且文件里已记着同样的满额时不再重写。脚本需放到固定位置（与 statusLine 脚本同目录），定时任务只调这一份 |
-| Codex | 优先让本机 `codex app-server` 查询账号的限额（实时）；找不到 codex 或查询失败时，回退到 `~/.codex/sessions`、`archived_sessions` 里最近 rollout（`.jsonl` 或压缩后的 `.jsonl.zst`）最后一条 `token_count` 事件的 `rate_limits` | 实时查询只用 Codex 自己的登录态，采集器不读取、不保存令牌，只取限额数字；在后台线程里刷新，结果缓存 60 秒（超过 5 分钟不用，失败 120 秒后重试，整次查询超时 15 秒），`deck-push --once` 会等一次刷新完成。codex 的查找顺序：环境变量 `DECK_CODEX_BIN`（设置后只认它）、`PATH` 里的 `codex`、macOS 上 ChatGPT 桌面应用内置的 codex。回退的 rollout 快照免凭据，是上一次使用时的数据；读 `.zst` 需要 Python 3.14+（`server.py`）或 `deck-push`（内置解压） |
-| Antigravity | 调本机 language server 的 `GetUserStatus`（只连 `127.0.0.1`，端口与令牌取自 `daemon/hub_*.json`，且要求文件属当前用户、进程仍存活） | 令牌只在进程内使用，不打印、不落盘、不上报；返回里的账号信息一律不读，只取套餐名与各模型的额度，按“重置时间 + 剩余比例”分组。接口结果缓存 30 秒（失败 15 秒后重试） |
-
-重置时间一律取来源给的实测值，不写死任何周期锚点（各人的周期不同）。窗口的重置时间已过（数据是旧快照）时：周窗口按自身长度顺延到下一个未来时刻；5 小时这类从首次使用起算的短窗口没有可信的下一个重置时间。两种情况都标 `est: true`、已用未知（`used` 为 `null`，前端显示“剩余 —”），后者 `resets_at` 为空，无可信重置时间的显示“无最新数据”。卡片固定按 Claude、Codex、Antigravity 的顺序排列（按默认档位 id `codex`、`agy` 分组；给 Codex / Antigravity 档位改了别的 id 时，它们会排进 Claude 一组）。任何一项采集失败只让该订阅缺席，不影响会话采集。Linux 容器版暂不支持这些订阅用量；Windows 尚未验证。
+Codex 没有进程登记，没在工作的会话一律算“已完成”。采集是只读打开（SQLite 打开 WAL 库时可能在 Codex 目录里留下 `-shm` 等辅助文件），只读取最近更新的 300 个线程。`deck-push` 开启 `--redact` 时，Codex 的标题只用项目名。Linux 容器版的 compose 里 `DECK_SOURCES` 是显式列表，默认不含 Codex，也没有挂载 Codex 目录。
 
 ### 主会话
 

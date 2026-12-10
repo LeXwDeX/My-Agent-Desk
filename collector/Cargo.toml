@@ -3,7 +3,7 @@ name = "deck-push"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
-description = "Agent Deck 推送采集器：只读扫描本机 Claude Code 各档位目录与 Antigravity 数据目录，定时推送到 hub"
+description = "Agent Deck 推送采集器：只读扫描本机 Claude Code 各档位目录、Antigravity 与 Codex 数据，定时推送到 hub"
 publish = false
 
 [[bin]]
@@ -18,7 +18,6 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 sha1_smol = "1"
 libc = "0.2"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
-ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "s"

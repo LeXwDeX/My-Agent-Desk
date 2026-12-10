@@ -17,7 +17,7 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "Python 语法检查"
 docker run --rm -v "$PWD":/src:ro -w /src -e PYTHONDONTWRITEBYTECODE=1 "$PY_IMG" \
-  python -c "import ast,sys; [ast.parse(open(f).read(), f) for f in ('server.py','antigravity.py','quota.py','tools/gen_avatars.py','tools/demo_push.py')]; print('ok')"
+  python -c "import ast,sys; [ast.parse(open(f).read(), f) for f in ('server.py','antigravity.py','codex.py','tools/gen_avatars.py','tools/demo_push.py')]; print('ok')"
 
 step "任务分类器单测（unittest，不访问网络）"
 docker run --rm -v "$PWD":/src:ro -w /src -e PYTHONDONTWRITEBYTECODE=1 "$PY_IMG" \

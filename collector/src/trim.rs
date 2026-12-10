@@ -64,16 +64,6 @@ fn clamp_fields(st: &mut State) {
             cv(&mut a.tool, 40);
         }
     }
-    st.quotas.truncate(8);
-    for q in &mut st.quotas {
-        cs(&mut q.label, 40);
-        co(&mut q.plan, 40);
-        q.windows.truncate(8);
-        for w in &mut q.windows {
-            cs(&mut w.key, 24);
-            cs(&mut w.label, 24);
-        }
-    }
     for e in &mut st.events {
         cs(&mut e.lid, 64);
         co(&mut e.aid, 64);
@@ -288,7 +278,6 @@ mod tests {
             sources: vec![SrcStat { id: "cli".into(), label: Value::String("claude".into()), dir: "~/.claude".into(), online: 0, working: 0, sessions: 0, agents: 0 }],
             leads,
             events,
-            quotas: Vec::new(),
         }
     }
 
