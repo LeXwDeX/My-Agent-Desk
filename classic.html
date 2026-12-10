@@ -11,7 +11,7 @@
   --bg:#0c0d10; --panel:#131418; --panel2:#17181d; --line:#22242b; --line2:#2c2f37;
   --text:#ebe7df; --dim:#8b877f; --faint:#5b5852;
   --work:#ff9a3c; --idle:#e8c46a; --done:#6fcf8a; --stop:#8c93a3; --fail:#ff6b6b;
-  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8; --codex:#ff7aa8;
+  --app:#e08a5f; --cli:#b8b3a8; --ds:#5b9dff; --qwen:#a884ff; --agy:#3cc3b8;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
 }
@@ -55,27 +55,6 @@ h1{font-family:var(--sans);font-size:30px;font-weight:700;margin:6px 0 0;letter-
 .stat .col{display:flex;flex-direction:column;gap:5px;flex:1;min-width:0}
 .bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;width:100%}
 .bar i{display:block;height:100%;background:var(--work);transition:width .8s ease}
-
-/* quota 订阅用量 */
-.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 10px;margin:0 0 12px}
-.quota[hidden]{display:none}
-.qd{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px 9px;min-width:0}
-.qh{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:5px;min-height:16px;white-space:nowrap}
-.qh i{width:8px;height:8px;border-radius:2px;background:var(--qc);flex:none;align-self:center}
-.qh b{font:600 12.5px var(--sans);overflow:hidden;text-overflow:ellipsis;min-width:0}
-.qh small{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;min-width:0}
-.qh em{margin-left:auto;font-style:normal;font-size:10.5px;color:var(--idle);flex:none}
-.qw{display:grid;grid-template-columns:5.2em minmax(40px,1fr) auto;align-items:center;gap:0 10px;padding:2px 0;font-size:11px}
-.qn{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qbar{height:5px;background:var(--line);border-radius:3px;overflow:hidden}
-.qbar i{display:block;height:100%;background:var(--done);border-radius:3px;transition:width .8s ease}
-.qw.warn .qbar i{background:var(--work)} .qw.crit .qbar i{background:var(--fail)}
-.qt{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
-.qt b{font-weight:700;color:var(--text)}
-.qw.warn .qt b{color:var(--work)} .qw.crit .qt b{color:var(--fail)} .qw.na .qt b{color:var(--faint)}
-.qw.exp .qt{color:var(--faint)}
-.qw.sp{visibility:hidden}
-.qd.stale .qbar{opacity:.35} .qd.stale .qt b{opacity:.6}
 
 /* sources */
 .sources{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
@@ -217,7 +196,6 @@ footer{margin-top:14px;font-size:11px;color:var(--faint);display:flex;justify-co
 
 <section class="stats" id="stats"></section>
 <section class="sources" id="sources"></section>
-<section class="quota" id="quota" hidden aria-label="订阅用量"></section>
 
 <div class="grid">
   <section class="panel lanes">
@@ -242,8 +220,8 @@ footer{margin-top:14px;font-size:11px;color:var(--faint);display:flex;justify-co
 const IC_P = {caretD:`<path fill="currentColor" d="M3.5 5.75L8 11l4.5-5.25z"/>`,caretU:`<path fill="currentColor" d="M3.5 10.25L8 5l4.5 5.25z"/>`,close:`<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 4l8 8M12 4l-8 8"/>`,check:`<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 8.4l3.3 3.3L13 4.6"/>`,stop:`<rect fill="currentColor" x="4" y="4" width="8" height="8" rx="1.5"/>`};
 const IC = Object.fromEntries(Object.entries(IC_P).map(([k, p]) => [k, `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true">${p}</svg>`]));
 const $ = id => document.getElementById(id);
-const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)", codex:"var(--codex)"};
-const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8", codex:"#ff7aa8"};
+const SRC_COLOR = {app:"var(--app)", cli:"var(--cli)", ds:"var(--ds)", qwen:"var(--qwen)", agy:"var(--agy)"};
+const SRC_HEX = {app:"#e08a5f", cli:"#b8b3a8", ds:"#5b9dff", qwen:"#a884ff", agy:"#3cc3b8"};
 const JOB_PALETTE = ["#ff9a3c","#5b9dff","#6fcf8a","#a884ff","#e8c46a","#4fd1c5","#ff7aa8","#9ccc65","#f0a35e","#7aa2ff"];
 const KIND_LABEL = {on:"ON DUTY", finished:"FINISHED", done:"DONE", stopped:"STOPPED", failed:"FAILED"};
 const ST_LABEL = {working:"WORKING", idle:"IDLE", finished:IC.check+" FINISHED", done:IC.check+" DONE", stopped:IC.stop+" STOPPED", failed:IC.close+" FAILED"};
@@ -309,58 +287,6 @@ function shortModel(m){
   return s;
 }
 // </model>
-
-// <quota> 订阅用量（纯函数，不碰 DOM）：重置时间一律用后端给的 resets_at（毫秒），页面不写死任何重置点
-const QUOTA_STALE_MS=15*60e3, QUOTA_FAR_MS=48*3600e3, QUOTA_DAYS=["周日","周一","周二","周三","周四","周五","周六"];
-const quotaNum=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
-function quotaPct(used){ const n=quotaNum(used); return n==null?null:Math.max(0,Math.min(100,Math.round(n))) }   // 已用 %，取整到 0~100；未知 → null
-function quotaLevel(pct){ return pct==null?"na":pct>=95?"crit":pct>=80?"warn":"ok" }                          // ≥95 危险，≥80 警示
-const quotaGrp=q=>{ const b=String(q&&typeof q==="object"?q.id??"":"").split("@")[0]; return b==="codex"?0:b==="agy"?1:2 };   // 0 Codex | 1 Antigravity | 2 Claude（其余档位）
-function quotaSort(list){                                               // 卡片固定为 Codex | Antigravity | Claude；组内保持原顺序（基础 id = 去掉 @设备 后缀）
-  if(!Array.isArray(list)) return list;
-  return list.map((q,i)=>[quotaGrp(q),i,q]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
-}
-function quotaFill(list){                                               // 有订阅数据但没有 Claude 卡片时补一张“无最新数据”的占位（Claude 只有 7 天窗口）；不改入参
-  if(!Array.isArray(list)||!list.length||list.some(q=>q&&typeof q==="object"&&quotaGrp(q)===2)) return list;
-  return list.concat([{id:"app", label:"Claude", at:null, windows:[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}, {key:"seven_day_fable", label:"Fable 5", used:null, resets_at:null, est:true}]}]);
-}
-function quotaReset(at, now, est, used){                                // 重置倒计时文案；est = 按窗口长度顺延推算的重置点，前面标“约”
-  const t=quotaNum(at); if(t==null) return est?(used===0?"窗口未开始":"无最新数据"):"";   // est 且无重置点：用量未知 = 无最新数据；用量恰为 0 是旧数据（过期曾记 0）= 窗口未开始
-  const d=t-now, pre=est?"约 ":"";
-  if(d<=0) return "已过重置时间";
-  if(d>QUOTA_FAR_MS){ const x=new Date(t), p=n=>String(n).padStart(2,"0"); return pre+(d>6*864e5?(x.getMonth()+1)+"/"+x.getDate()+" ":"")+QUOTA_DAYS[x.getDay()]+" "+p(x.getHours())+":"+p(x.getMinutes())+" 重置" }   // 6 天以上带上日期，免得看成本周
-  const m=Math.floor(d/60e3);
-  if(m<1) return pre+"不到 1 分钟后重置";
-  if(m<60) return pre+m+" 分后重置";
-  return pre+Math.floor(m/60)+" 小时"+(m%60?" "+m%60+" 分":"")+"后重置";
-}
-function quotaAge(at, now){                                             // 快照超过 15 分钟算陈旧，返回“x 小时前的数据”；新鲜或未知返回 ""
-  const t=quotaNum(at); if(t==null||now-t<=QUOTA_STALE_MS) return "";
-  const m=Math.floor((now-t)/60e3);
-  if(m<60) return m+" 分钟前的数据";
-  const hh=Math.floor(m/60);
-  return hh<48 ? hh+" 小时前的数据" : Math.floor(hh/24)+" 天前的数据";
-}
-function quotaWin(w, now){
-  w=w&&typeof w==="object"?w:{};
-  const pct=quotaPct(w.used), t=quotaNum(w.resets_at);
-  return {label:String(w.label??w.key??""), pct, left:pct==null?null:100-pct, level:quotaLevel(pct), used:quotaNum(w.used),
-    expired:t!=null&&t<=now, reset:quotaReset(w.resets_at, now, !!w.est, quotaNum(w.used))};
-}
-function quotaHtml(list, now){                                          // 外来文本一律过 h()；无数据返回 ""
-  if(!Array.isArray(list)) return "";
-  return list.map((q,i)=>{
-    if(!q||typeof q!=="object") return "";
-    const cl=quotaGrp(q)===2, src=(Array.isArray(q.windows)?q.windows:[]).filter(w=>!(cl&&w&&w.key==="five_hour"));   // Claude 只显示 7 天，不显示 5 小时
-    const wins=(cl&&!src.length?[{key:"seven_day", label:"通用", used:null, resets_at:null, est:true}]:src).map(w=>quotaWin(w, now));   // 只有 5 小时窗口的 Claude 卡片：补一行“无最新数据”的 7 天，不留空卡片
-    const age=quotaAge(q.at, now);
-    return `<div class="qd${age?" stale":""}" data-key="q${i}" style="--qc:${h(sCol(q.id))}">
-      <div class="qh"><i></i><b>${h(q.label||q.id||"?")}</b>${q.plan?`<small>${h(q.plan)}</small>`:""}${age?`<em>${h(age)}</em>`:""}</div>
-      ${quotaGrp(q)===2&&wins.length===1?`<div class="qw sp" aria-hidden="true"><span class="qn">天</span><span class="qbar"></span><span class="qt"><b>剩</b></span></div>`:""}${wins.map(w=>`<div class="qw ${w.level}${w.expired?" exp":""}"${w.used==null?"":` title="已用 ${h(w.used)}%"`}><span class="qn">${h(w.label)}</span><span class="qbar"><i style="width:${w.pct==null?0:w.pct}%"></i></span><span class="qt"><b>剩余 ${w.left==null?"—":w.left+"%"}</b>${w.reset?" · "+h(w.reset):""}</span></div>`).join("")}
-    </div>`;
-  }).join("");
-}
-// </quota>
 
 /* 像素头像：按 id 生成 8x8 左右对称小人，颜色由哈希决定 */
 const AV_CACHE = new Map();
@@ -435,12 +361,6 @@ function renderSources(){
       <span class="nm">${h(s.label)}</span>
       <span class="meta">${s.working?`<em>${s.working} 工作</em> · `:""}${s.online}/${s.sessions} 在线${s.agents?` · ${s.agents} 子`:""}</span>
     </button>`).join(""));
-}
-
-function renderQuota(){
-  const el=$("quota"); if(!el) return;
-  const html=quotaHtml(quotaSort(quotaFill(S.data.quotas)), now());
-  el.hidden=!html; patch(el,html);
 }
 
 function renderJobs(){
@@ -627,7 +547,7 @@ addEventListener("keydown", e => { if(e.key==="Escape" && S.pinReply!=null){ S.p
 function render(){
   if(!S.data) return;
   patch($("eyebrow"),`AGENT DECK · <span style="text-transform:none;color:var(--text)">${h(S.data.host)}</span> · 值班台`);
-  renderStats(); renderSources(); renderQuota(); renderJobs(); renderAxis(); renderLanes(); renderLog();
+  renderStats(); renderSources(); renderJobs(); renderAxis(); renderLanes(); renderLog();
   rtShow();
 }
 

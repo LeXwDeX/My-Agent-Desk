@@ -1,7 +1,7 @@
 FROM python:3.13-alpine
 
 WORKDIR /app
-COPY server.py antigravity.py quota.py index.html classic.html office.html city.html ./
+COPY server.py antigravity.py index.html classic.html office.html city.html ./
 COPY avatars ./avatars
 
 ENV PYTHONUNBUFFERED=1 \

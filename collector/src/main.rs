@@ -6,7 +6,6 @@
 mod antigravity;
 #[macro_use]
 mod logging;
-mod quota;
 mod scan;
 mod text;
 mod timefmt;
@@ -488,7 +487,6 @@ fn main() {
     let mut scanner = Scanner::new(conf);
 
     if o.once {
-        scanner.wait_live_quotas();
         let t0 = Instant::now();
         let st = scanner.scan(&o.sources, o.hours);
         info!(
