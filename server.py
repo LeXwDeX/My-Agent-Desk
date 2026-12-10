@@ -44,6 +44,12 @@ DB_KINDS = {  # 读私有 SQLite 的档位类型 → 采集函数(档位, horizo
 }
 _DB_ERR: dict[str, str] = {}  # 这类档位上一次的读取错误（按档位 id），只用于去重日志
 
+
+def db_kind(s: dict) -> str | None:
+    """档位属于 DB_KINDS 时返回 kind；自定义档位里 kind 写成列表 / 对象等不可哈希值时按普通 Claude 档位处理，不让 scan 抛 TypeError。"""
+    k = s.get("kind")
+    return k if isinstance(k, str) and k in DB_KINDS else None
+
 LIVE_SECS = 90  # 记录文件在这段时间内有写入，视为仍在工作
 HEAD_BYTES = 96 * 1024
 TAIL_BYTES = 256 * 1024
@@ -429,7 +435,7 @@ def scan(sources: list[dict], hours: float) -> dict:
 
     by_dir: dict[str, list[dict]] = {}
     for s in sources:
-        if s.get("kind") in DB_KINDS:
+        if db_kind(s):
             continue  # 数据格式不同，下面单独处理
         by_dir.setdefault(s["dir"], []).append(s)
 
@@ -562,7 +568,7 @@ def scan(sources: list[dict], hours: float) -> dict:
                     ss["working"] += 1
 
     for s in sources:
-        if s.get("kind") not in DB_KINDS:
+        if not db_kind(s):
             continue
         ss = src_stats[s["id"]] = {"id": s["id"], "label": s["label"], "dir": s["dir"], "online": 0, "working": 0, "sessions": 0, "agents": 0}
         try:  # 私有格式，解析出意外只让本档位为空，不拖垮整个 scan
